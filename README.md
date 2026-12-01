@@ -17,6 +17,11 @@ npm run test:browser
 
 Camera access needs a secure context: `localhost` works, a phone on the network needs HTTPS.
 
+## Try it without phones
+
+- Host page: "See a sample class" (or `/?sample=1`) plays 8 made-up students walking for 90 s, with the teacher prompts, sample answers and a final class report. `samplespeed=10` plays it ten times faster. It makes no relay requests and is never mixed with a real room; Exit returns to the real room.
+- Phone page: "Try a sample walk" (or `join.html?sample=1`) feeds a scripted walker through the real measuring code, with an animated stick figure in place of the camera.
+
 ## How it measures
 
 - Camera: MediaPipe PoseLandmarker lite runs on the device. Scale comes from the entered height (default by age) and the pixel span from eye line to ankle. Step length is the ankle gap along the walking direction at each stride peak. Speed is the hip midpoint slope over one second. Outliers are clipped to a running median.

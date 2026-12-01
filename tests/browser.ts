@@ -180,6 +180,124 @@ try {
   });
   results.push(`     (model ran on the ${delegate} delegate)`);
 
+
+  const relayTraffic = (p: Page) => {
+    const seen = { requests: [] as string[], sockets: 0 };
+    p.on('request', (r) => { if (/\/rooms(\/|$)/.test(new URL(r.url()).pathname)) seen.requests.push(r.url()); });
+    p.on('websocket', () => { seen.sockets++; });
+    return seen;
+  };
+
+  await step('a sample class runs on the host, ends in a report, and exits cleanly', async () => {
+    const h = await context.newPage();
+    watch(h, 'sample host');
+    await h.setViewportSize({ width: 1280, height: 800 });
+    await h.goto(url + '/?samplespeed=10');
+    await h.waitForFunction(() => /^[A-Z2-9]{5}$/.test(document.getElementById('code')!.textContent!), null, { timeout: 15000 });
+    await h.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    assert.equal(await h.locator('.guide li').count(), 3);
+    assert.match((await h.textContent('#next-line'))!, /scan the code/);
+    await h.screenshot({ path: `${SHOTS}/host-first-run-1280x800.png` });
+
+    const traffic = relayTraffic(h);
+    const frames: string[] = [];
+    h.on('websocket', (ws) => ws.on('framesent', (f) => frames.push(String(f.payload))));
+    await h.click('#sample-start');
+    assert.equal(await h.isVisible('#sample-banner'), true);
+    assert.match((await h.textContent('#sample-banner'))!, /Sample class/);
+    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
+    assert.equal(await h.isVisible('.join'), false);
+    const sum = () => h.$$eval('.card [data-k=steps]', (els) => els.reduce((a, e) => a + Number(e.textContent), 0));
+    await h.waitForFunction(() => [...document.querySelectorAll('.card [data-k=steps]')].every((e) => Number(e.textContent) > 5), null, { timeout: 8000 });
+    const a = await sum();
+    const w1 = await h.$eval('#fill', (e) => parseFloat((e as HTMLElement).style.width));
+    await h.waitForTimeout(1200);
+    assert.ok((await sum()) > a);
+    assert.ok((await h.$eval('#fill', (e) => parseFloat((e as HTMLElement).style.width))) > w1);
+    const paces = await h.$$eval('.card [data-k=step]', (els) => new Set(els.map((e) => e.textContent)).size);
+    assert.ok(paces >= 6, `strides should differ, got ${paces}`);
+    await h.waitForFunction(() => /0\.25 m/.test(document.getElementById('say')!.textContent!), null, { timeout: 8000 });
+    await h.waitForFunction(() => !document.getElementById('said')!.hidden && /4000/.test(document.getElementById('said')!.textContent!), null, { timeout: 8000 });
+    await h.screenshot({ path: `${SHOTS}/host-sample-mid-1280x800.png` });
+    await h.waitForFunction(() => !document.getElementById('report')!.hidden, null, { timeout: 20000 });
+    const headline = (await h.textContent('#report-headline'))!;
+    assert.match(headline, /whole kilometre in/);
+    assert.equal(await h.locator('#report-table tr').count(), 9);
+    assert.match((await h.textContent('#report-facts'))!, /lengths of this 12 m room/);
+    assert.match((await h.textContent('#say'))!, /How long would 1 km take/);
+    assert.ok(num(await h.textContent('#total-num')) >= 1000);
+    await h.screenshot({ path: `${SHOTS}/host-sample-report-1280x800.png` });
+    assert.deepEqual(traffic.requests, [], 'no relay requests in sample mode');
+    assert.ok(frames.every((f) => /"type":"ping"/.test(f)), `only keep-alives may be sent: ${frames.join(' ')}`);
+    await h.click('#report-close');
+    await h.click('#sample-exit');
+    assert.equal(await h.isVisible('#sample-banner'), false);
+    assert.equal(await h.locator('.card').count(), 0);
+    assert.equal(await h.isVisible('.join'), true);
+    assert.equal(await h.isVisible('#sample-start'), true);
+    assert.match((await h.textContent('#say'))!, /Walk five steps/);
+    await h.close();
+  });
+
+  await step('a sample class never mixes with a real room', async () => {
+    const h = await context.newPage();
+    watch(h, 'mixed host');
+    await h.goto(url + '/?samplespeed=20');
+    await h.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    const roomCode = (await h.textContent('#code'))!;
+    const p = await context.newPage();
+    watch(p, 'mixed player');
+    await p.setViewportSize({ width: 390, height: 844 });
+    await p.goto(`${url}/join.html?code=${roomCode}&test=1&nocam=1`);
+    await p.fill('#name', 'Real Rae');
+    await p.click('#go');
+    await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
+    await h.waitForFunction(() => document.querySelectorAll('.card').length === 1, null, { timeout: 10000 });
+    await h.click('#sample-start');
+    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
+    assert.equal(await h.locator('.card .who span', { hasText: 'Real Rae' }).count(), 0);
+    await h.click('#sample-exit');
+    await h.waitForFunction(() => document.querySelectorAll('.card').length === 1, null, { timeout: 5000 });
+    assert.equal(await h.locator('.card .who span').textContent(), 'Real Rae');
+    await p.close();
+    await h.close();
+  });
+
+  await step('the sample link runs a whole class with no relay traffic at all', async () => {
+    const h = await context.newPage();
+    watch(h, 'deep link host');
+    const traffic = relayTraffic(h);
+    await h.goto(url + '/?sample=1&samplespeed=30');
+    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
+    await h.waitForFunction(() => !document.getElementById('report')!.hidden, null, { timeout: 15000 });
+    assert.deepEqual(traffic, { requests: [], sockets: 0 });
+    await h.close();
+  });
+
+  await step('the sample walk feeds the real measuring code with no network', async () => {
+    const p = await context.newPage();
+    watch(p, 'sample walker');
+    await p.setViewportSize({ width: 390, height: 844 });
+    const traffic = relayTraffic(p);
+    await p.goto(`${url}/join.html`);
+    assert.equal(await p.isVisible('#sample-walk'), true);
+    await p.fill('#cm', '130');
+    await p.click('#sample-walk');
+    await p.waitForFunction(() => Number(document.getElementById('t-steps')!.textContent) >= 8, null, { timeout: 20000 });
+    await p.waitForFunction(() => { const c = document.getElementById('overlay') as HTMLCanvasElement; return c.width > 0 && c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 3 && v > 0); }, null, { timeout: 10000 });
+    await p.screenshot({ path: `${SHOTS}/sample-walk-390x844.png` });
+    const read = () => p.evaluate(() => ({ steps: Number(document.getElementById('t-steps')!.textContent), step: parseFloat(document.getElementById('t-step')!.textContent!), dist: parseFloat(document.getElementById('t-dist')!.textContent!) }));
+    const a = await read();
+    near(a.step, 0.546, 0.15);
+    await p.waitForTimeout(2500);
+    const b = await read();
+    assert.ok(b.steps > a.steps && b.dist >= a.dist, JSON.stringify({ a, b }));
+    assert.equal(await p.isVisible('#video'), false);
+    assert.match((await p.textContent('#sample-tag'))!, /Sample walk/);
+    assert.deepEqual(traffic, { requests: [], sockets: 0 });
+    await p.close();
+  });
+
   await step('no page errors', async () => { assert.deepEqual(errors, []); });
 } finally {
   await browser.close();

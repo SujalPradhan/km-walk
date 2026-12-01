@@ -2,6 +2,7 @@ import { WalkAnalyzer } from './core/analyzer.ts';
 import { ADULT_HEIGHT, clampHeight, DEFAULT_HEIGHT, HEIGHT_BY_AGE } from './core/height.ts';
 import { formatDuration, minutesPerKm } from './core/kilometre.ts';
 import { Pedometer } from './core/pedometer.ts';
+import { ScriptedWalker } from './core/samplewalk.ts';
 import { PROMPTS } from './core/prompts.ts';
 import type { PoseFrame, Reading, Status } from './core/types.ts';
 import { RoomSocket, streamUrl, type Wire } from './net.ts';
@@ -24,6 +25,7 @@ const app = document.querySelector<HTMLElement>('#app')!;
 app.innerHTML = `
 <section class="form" id="form">
   <h1>Join the walk</h1>
+  <p class="lead-line" id="lead-form">Type your name and height, then press Start. Your phone will watch you walk.</p>
   <p id="code-line"></p>
   <label id="code-wrap" hidden>Room code<input id="code-in" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
   <label>Your name<input id="name" maxlength="18" autocomplete="off" placeholder="Pick a name or leave blank"></label>
@@ -33,10 +35,14 @@ app.innerHTML = `
   </div>
   <label>How should I measure you?<select id="mode"><option value="camera">Camera: put the phone far away</option><option value="motion">Motion: carry the phone</option></select></label>
   <button class="primary go" id="go">Start</button>
+  <button class="try" id="sample-walk">Try a sample walk</button>
+  <details><summary>Details: what is measured</summary><p>Camera mode finds your ankles and hips and measures your step length from the gap between your ankles, scaled by your height. Motion mode counts steps from the phone's movement. No video leaves your phone.</p></details>
 </section>
 <section id="live" hidden>
   <div class="p-top"><span><i id="dot"></i><b id="who">Joining...</b></span><span class="link" id="link">Connecting</span></div>
+  <p class="lead-line" id="lead">Prop your phone 3 to 5 m away, then walk across the view.</p>
   <div class="cam" id="cam"><video id="video" playsinline muted autoplay></video><canvas id="overlay"></canvas><p class="off" id="off" hidden></p></div>
+  <div class="sample-tag" id="sample-tag" hidden>Sample walk: a made-up walker stands in for the camera. Nothing is sent.</div>
   <div class="banner" id="banner">Getting ready...</div>
   <div class="tiles">
     <div class="tile"><b id="t-steps">0</b><span>steps</span></div>
@@ -46,7 +52,7 @@ app.innerHTML = `
   </div>
   <div class="pace2" id="pace"></div>
   <div class="teach" id="teach" hidden></div>
-  <div class="p-actions"><button id="flip">Switch camera</button></div>
+  <div class="p-actions"><button id="flip">Switch camera</button><button id="sample-stop" hidden>Stop sample</button></div>
 </section>
 <div class="over" id="over" hidden>The walk has ended. Scan the shared screen to join the next one.</div>`;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -57,6 +63,7 @@ let reading: Reading = { status: 'idle', prompt: 'Getting ready...', step: null,
 let socket: RoomSocket | null = null, online = false, hostOn = false, sentKey = '', facing: 'user' | 'environment' = 'user';
 let stream: MediaStream | null = null, tracker: Tracker | null = null, stopMotion: (() => void) | null = null, running = false, lastAt = 0;
 let info = { delegate: '', frames: 0 };
+let sampling = false;
 
 input('name').value = store.get('km-name');
 if (store.get('km-cm')) input('cm').value = store.get('km-cm');
@@ -103,6 +110,10 @@ function drawSkeleton(f: PoseFrame) {
   const g = c.getContext('2d')!;
   g.clearRect(0, 0, c.width, c.height);
   if (!f.lm) return;
+  if (sampling) {
+    g.fillStyle = '#ffffff22';
+    g.fillRect(0, f.height * 0.95, f.width, 3);
+  }
   g.lineWidth = Math.max(3, f.width / 160);
   g.strokeStyle = reading.status === 'ok' ? '#2ee6a6' : '#ffb703';
   g.lineCap = 'round';
@@ -110,6 +121,10 @@ function drawSkeleton(f: PoseFrame) {
     const p = f.lm[a], q = f.lm[b];
     if (p.visibility < 0.5 || q.visibility < 0.5) continue;
     g.beginPath(); g.moveTo(p.x * f.width, p.y * f.height); g.lineTo(q.x * f.width, q.y * f.height); g.stroke();
+  }
+  if (sampling && f.lm[0].visibility > 0.5) {
+    const n = f.lm[0], r = f.width / 40;
+    g.beginPath(); g.arc(n.x * f.width, n.y * f.height, r, 0, Math.PI * 2); g.stroke();
   }
 }
 
@@ -218,7 +233,37 @@ function begin() {
   else if (noCamera) show({ ...reading, status: 'walk', prompt: PROMPTS[0].sub });
   else void startCamera();
 }
+function beginSample() {
+  height = clampHeight(Number(input('cm').value) / 100);
+  analyzer = new WalkAnalyzer(height);
+  sampling = true;
+  const walker = new ScriptedWalker(height, height * 0.42, 2);
+  $('form').hidden = true;
+  $('live').hidden = false;
+  $('who').textContent = 'Sample walker';
+  $('link').textContent = 'Sample (offline)';
+  $('lead').textContent = 'This is what the camera would see. Watch the steps, stride and metres grow.';
+  $('video').hidden = true;
+  $('off').hidden = true;
+  $('cam').classList.remove('flip');
+  $('cam').classList.add('sampled');
+  $('flip').hidden = true;
+  $('sample-tag').hidden = false;
+  $('sample-stop').hidden = false;
+  show({ ...reading, status: 'walk', prompt: 'Walk sideways across the view, at least 5 steps.' });
+  let last = performance.now();
+  setInterval(() => {
+    const now = performance.now(), dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    const f = walker.next(dt);
+    if (f) onFrame(f);
+    else { show(analyzer.push({ t: walker.time, width: 640, height: 480, lm: null })); $<HTMLCanvasElement>('overlay').getContext('2d')!.clearRect(0, 0, 640, 480); }
+  }, 33);
+}
 $('go').addEventListener('click', begin);
+$('sample-walk').addEventListener('click', beginSample);
+$('sample-stop').addEventListener('click', () => { location.href = location.pathname + location.search.replace(/[?&]sample=1/, ''); });
+if (params.has('sample')) beginSample();
 $('flip').addEventListener('click', () => { facing = facing === 'user' ? 'environment' : 'user'; void startCamera(); });
 window.addEventListener('pagehide', () => { running = false; socket?.close(); stream?.getTracks().forEach((t) => t.stop()); stopMotion?.(); });
 
