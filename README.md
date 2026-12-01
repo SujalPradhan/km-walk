@@ -27,11 +27,15 @@ Camera access needs a secure context: `localhost` works, a phone on the network 
 
 `room.mjs` is the room logic (codes, names, colours, input sanitising, fan-out). `server.mjs` + `relay.mjs` run it in Node for local dev. `relay/worker.mjs` runs the same module in a Cloudflare Worker with a Durable Object.
 
-Deploying (not done here):
+Live: https://km-walk.pages.dev
 
-1. Set `ALLOWED_ORIGINS` in `relay/wrangler.jsonc` to the site origin(s).
-2. `npm run relay:deploy` (needs wrangler and a Cloudflare account).
-3. Build the site with `VITE_RELAY_ORIGIN=https://<worker-host>` and host `dist/` on any static host over HTTPS.
+Deploying (Cloudflare Workers and Pages, wrangler pinned to 4.156.0 through `npx`):
+
+1. Set `ALLOWED_ORIGINS` in `relay/wrangler.jsonc` to the site origin(s), plus localhost for dev.
+2. Log in with `npx wrangler@4.156.0 login` and set `CLOUDFLARE_ACCOUNT_ID` in the `relay:deploy` and `site:deploy` scripts to your account.
+3. `RELAY_ORIGIN=https://<your-worker-host> npm run deploy` deploys the relay Worker, builds the site with `VITE_RELAY_ORIGIN` set to that origin, and publishes `dist/` to the `km-walk` Pages project (create it once with `npx wrangler@4.156.0 pages project create km-walk --production-branch main`).
+
+Every Pages file is under 25 MB (the largest is a 13.5 MB wasm).
 
 ## License
 
