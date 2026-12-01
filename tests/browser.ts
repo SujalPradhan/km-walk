@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { chromium, type Page } from 'playwright';
 import { cutOff, walk } from './synth.ts';
 
-const SHOTS = '/private/tmp/claude-501/-Users-sujal-Mobile-Apps/5102d236-49d8-4b20-bc4c-0f6815aca7f0/scratchpad/kmwalk';
+const SHOTS = process.env.SHOT_DIR || './test-output';
 mkdirSync(SHOTS, { recursive: true });
 
 const STUBS = `
