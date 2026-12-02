@@ -2,6 +2,9 @@ import QRCode from 'qrcode';
 import { compare, fastest, formatDistance, formatDuration, KM, minutesPerKm, progress, totalDistance } from './core/kilometre.ts';
 import { PROMPTS } from './core/prompts.ts';
 import { buildReport, buildSampleClass, sampleAnswers, sampleAt, SAMPLE_ROOM_M, SAMPLE_SECONDS, sampleReport, scriptAt, type Report, type SampleClass } from './core/sample.ts';
+import { buildHistory, buildTeammate, FEATURED_ID, TEAMMATE_ID } from './core/history.ts';
+import { buildOverview, buildProfile } from './core/profile.ts';
+import { overviewHtml, profileHtml } from './profileview.ts';
 import { createRoom, joinLink, RoomSocket, streamUrl, type RoomInfo, type Wire } from './net.ts';
 
 interface Person { id: string; name: string; color: string; on: boolean; mode: string; status: string; step: number; speed: number; steps: number; dist: number; at: number }
@@ -17,6 +20,8 @@ app.innerHTML = `
   <span class="grow"></span>
   <span class="conn" id="conn">Connecting...</span>
   <button id="sample-start">See a sample class</button>
+  <button id="sample-student">See a sample student</button>
+  <button id="sample-teammate" hidden>See a sample teammate</button>
   <button id="report-open">Class report</button>
   <button id="reset">Start again</button>
 </header>
@@ -36,6 +41,7 @@ app.innerHTML = `
       <li><b>3</b><span>Each student walks across the camera's view. Their card fills in here.</span></li>
     </ol>
     <button id="sample-start-2" class="primary">See a sample class</button>
+    <button id="sample-student-2">See a sample student</button>
     <small>No phones or camera needed.</small>
   </div></div>
 </section>
@@ -59,8 +65,17 @@ app.innerHTML = `
     <p id="report-sub"></p>
     <ul id="report-facts"></ul>
     <table id="report-table"></table>
+    <p id="report-hint" hidden>Click a student to open their profile.</p>
+    <section class="weeks" id="report-weeks" hidden></section>
     <details><summary>Details: how these are worked out</summary><p>Steps for 1 km is 1000 m divided by the student's average step length. Time for 1 km uses their average walking speed. Class total adds everyone's metres together.</p></details>
     <div class="report-actions"><button id="report-close" class="primary">Close</button></div>
+  </div>
+</div>
+<div class="report" id="profile" hidden>
+  <div class="report-card">
+    <div class="sample-banner" id="profile-banner"><span id="profile-banner-text"></span><span class="grow"></span><button id="profile-exit">Exit sample</button></div>
+    <div id="profile-body"></div>
+    <div class="report-actions"><button id="profile-close">Close</button><button id="profile-class" class="primary" hidden>See their class</button></div>
   </div>
 </div>`;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -93,6 +108,7 @@ function renderCards() {
       el = document.createElement('article');
       el.className = 'card';
       el.dataset.id = p.id;
+      if (sample) { el.tabIndex = 0; el.setAttribute('role', 'button'); }
       el.innerHTML = cardHtml(p);
       el.querySelector('.who span')!.textContent = p.name;
       $('cards').appendChild(el);
@@ -232,6 +248,7 @@ function showReport(r: Report) {
   $('report-table').innerHTML = '<tr><th>Student</th><th>Steps</th><th>Walked</th><th>Steps for 1 km</th><th>Time for 1 km</th></tr>' + rows.map(() => '<tr><td><i></i><span></span></td><td></td><td></td><td></td><td></td></tr>').join('');
   $('report-table').querySelectorAll('tr:not(:first-child)').forEach((tr, i) => {
     const row = rows[i], c = tr.children;
+    (tr as HTMLElement).dataset.name = row.name;
     (c[0].querySelector('i') as HTMLElement).style.background = row.color;
     c[0].querySelector('span')!.textContent = row.name;
     c[1].textContent = String(row.steps);
@@ -239,8 +256,28 @@ function showReport(r: Report) {
     c[3].textContent = row.stepsPerKm ? String(row.stepsPerKm) : '--';
     c[4].textContent = formatDuration(row.minutes);
   });
+  $('report-hint').hidden = !sample;
+  $('report-weeks').hidden = !sample;
+  $('report').classList.toggle('pickable', !!sample);
+  if (sample) $('report-weeks').innerHTML = overviewHtml(buildOverview(sampleHistories()));
   $('report').hidden = false;
 }
+
+let histories: ReturnType<typeof buildHistory> | null = null;
+function sampleHistories() { return (histories ??= buildHistory(sample?.cls)); }
+
+function openProfile(id: string) {
+  const team = id === TEAMMATE_ID;
+  const h = team ? buildTeammate() : sampleHistories().find((x) => x.id === id);
+  if (!h) return;
+  $('profile-body').innerHTML = profileHtml(buildProfile(h));
+  $('profile-banner-text').innerHTML = `<b>${team ? 'Sample teammate' : sample ? 'Sample class' : 'Sample student'}.</b> ${team ? 'Made-up weekly walks.' : sample ? 'Made-up students.' : 'Made-up walking history.'} Nothing is sent or saved.`;
+  $('profile-class').hidden = !!sample || team;
+  $('profile').hidden = false;
+  $('profile').scrollTop = 0;
+  $('profile-body').parentElement!.scrollTop = 0;
+}
+function closeProfile() { $('profile').hidden = true; }
 
 function currentReport(): Report {
   if (sample?.done) return sampleReport(sample.cls);
@@ -293,6 +330,7 @@ function exitSample() {
   sample = null;
   view = real;
   $('report').hidden = true;
+  closeProfile();
   $('cards').replaceChildren($('empty'), ...real.cards.values());
   document.body.classList.remove('sampling');
   $('sample-banner').hidden = true;
@@ -305,6 +343,7 @@ function exitSample() {
 }
 
 function restartSample() {
+  closeProfile();
   if (!sample) return;
   clearInterval(sample.timer);
   sample = null;
@@ -318,6 +357,17 @@ function restartSample() {
 
 $('sample-start').addEventListener('click', startSample);
 $('sample-start-2').addEventListener('click', startSample);
+const openFeatured = () => openProfile(FEATURED_ID);
+$('sample-student').addEventListener('click', openFeatured);
+$('sample-student-2').addEventListener('click', openFeatured);
+$('sample-teammate').addEventListener('click', () => openProfile(TEAMMATE_ID));
+$('profile-close').addEventListener('click', closeProfile);
+$('profile-exit').addEventListener('click', () => { if (sample) exitSample(); else { closeProfile(); if (!room) void start(); } });
+$('profile-class').addEventListener('click', () => { closeProfile(); startSample(); });
+const personByName = (name: string) => sample?.cls.people.find((p) => p.name === name);
+$('report-table').addEventListener('click', (e) => { const tr = (e.target as HTMLElement).closest<HTMLElement>('tr[data-name]'); const p = tr && personByName(tr.dataset.name!); if (p) openProfile(p.id); });
+$('cards').addEventListener('click', (e) => { const id = (e.target as HTMLElement).closest<HTMLElement>('.card')?.dataset.id; if (sample && id) openProfile(id); });
+$('cards').addEventListener('keydown', (e) => { const el = (e.target as HTMLElement).closest<HTMLElement>('.card'); if (sample && el && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openProfile(el.dataset.id!); } });
 $('sample-exit').addEventListener('click', exitSample);
 $('report-open').addEventListener('click', () => showReport(currentReport()));
 $('report-close').addEventListener('click', () => { $('report').hidden = true; });
@@ -328,6 +378,7 @@ $('mode').addEventListener('click', (e) => {
   teamMode = b.dataset.mode === 'team';
   document.querySelectorAll('#mode button').forEach((x) => x.classList.toggle('on', x === b));
   $('goal').hidden = !teamMode;
+  $('sample-teammate').hidden = !teamMode;
   render();
 });
 $('goal-km').addEventListener('input', () => { const v = Number(($('goal-km') as HTMLInputElement).value); if (v > 0) { goalKm = v; render(); } });
@@ -349,5 +400,7 @@ window.addEventListener('keydown', (e) => {
 setInterval(render, 1000);
 renderPrompts();
 render();
-if (new URLSearchParams(location.search).has('sample')) startSample();
+const query = new URLSearchParams(location.search);
+if (query.has('sample')) startSample();
+else if (query.has('profile')) openFeatured();
 else void start();

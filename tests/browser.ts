@@ -298,6 +298,125 @@ try {
     await p.close();
   });
 
+  await step('sample student profile leads into the class and then the report, with no relay traffic', async () => {
+    const h = await context.newPage();
+    watch(h, 'profile host');
+    await h.setViewportSize({ width: 1280, height: 800 });
+    await h.goto(url + '/?samplespeed=30');
+    await h.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    await h.click('#report-open');
+    assert.equal(await h.isVisible('#report-weeks'), false, 'real reports have no three week section');
+    await h.click('#report-close');
+    const traffic = relayTraffic(h);
+    const frames: string[] = [];
+    h.on('websocket', (ws) => ws.on('framesent', (f) => frames.push(String(f.payload))));
+    await h.click('#sample-student');
+    assert.equal(await h.isVisible('#profile'), true);
+    assert.equal(await h.textContent('#profile-name'), 'Pebble');
+    assert.match((await h.textContent('#profile-joined'))!, /^Joined \d+ [A-Z][a-z]{2}$/);
+    assert.equal(await h.textContent('#profile-note'), "Pebble's pace improved by 2 min per km in 3 weeks.");
+    assert.match((await h.textContent('#profile-totals'))!, /km\s*walked.*6\s*sessions.*steps/);
+    assert.match((await h.textContent('#profile-records'))!, /longest walk.*best time for 1 km.*longest step/);
+    assert.match((await h.textContent('#profile-spk'))!, /steps per km now, \d+ fewer/);
+    assert.equal(await h.locator('#profile-chart .bar-col').count(), 6);
+    assert.equal(await h.locator('#profile-milestones li').count(), 3);
+    assert.equal(await h.locator('#profile-milestones li.yes').count(), 3);
+    assert.ok(await h.locator('#profile-answers .bad').count() >= 1 && await h.locator('#profile-answers .good').count() >= 1);
+    assert.match((await h.textContent('#profile-banner'))!, /Sample student/);
+    assert.equal(await h.isVisible('#profile-exit'), true);
+    await h.screenshot({ path: `${SHOTS}/profile-1280x800.png` });
+    await h.setViewportSize({ width: 1280, height: 1700 });
+    await h.screenshot({ path: `${SHOTS}/profile-full-1280x1700.png` });
+    await h.setViewportSize({ width: 1280, height: 800 });
+
+    await h.click('#profile-class');
+    assert.equal(await h.isVisible('#profile'), false);
+    assert.equal(await h.isVisible('#sample-banner'), true);
+    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
+    await h.waitForFunction(() => !document.getElementById('report')!.hidden, null, { timeout: 15000 });
+    assert.match((await h.textContent('#report-weeks'))!, /Class over 3 weeks/);
+    assert.equal(await h.locator('#report-weeks .bar-col').count(), 6);
+    assert.match((await h.textContent('#weeks-text'))!, /Pebble improved most, 2 min faster per km/);
+    await h.locator('#report-weeks').scrollIntoViewIfNeeded();
+    await h.locator('#report-weeks').screenshot({ path: `${SHOTS}/class-over-3-weeks.png` });
+    await h.screenshot({ path: `${SHOTS}/class-report-sample-1280x800.png` });
+    await h.click('#report-table tr[data-name="Mango"]');
+    assert.equal(await h.textContent('#profile-name'), 'Mango');
+    assert.equal(await h.isVisible('#profile-class'), false);
+    assert.match((await h.textContent('#profile-banner'))!, /Sample class/);
+    await h.click('#profile-close');
+    assert.equal(await h.isVisible('#report'), true);
+    assert.deepEqual(traffic.requests, [], 'no relay requests in sample mode');
+    assert.ok(frames.every((f) => /"type":"ping"/.test(f)), frames.join(' '));
+    await h.click('#report-close');
+    await h.click('#sample-exit');
+    assert.equal(await h.isVisible('#sample-banner'), false);
+    await h.close();
+  });
+
+  await step('a student card opens that student\'s profile and closes again', async () => {
+    const h = await context.newPage();
+    watch(h, 'card host');
+    await h.setViewportSize({ width: 1280, height: 800 });
+    const traffic = relayTraffic(h);
+    await h.goto(url + '/?sample=1&samplespeed=3');
+    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
+    await h.click('.card[data-id="sample-3"]');
+    assert.equal(await h.textContent('#profile-name'), 'Biscuit');
+    assert.match(await h.textContent('#profile-note') ?? '', /^Biscuit's pace improved by 0\.6 min per km in 3 weeks\.$/);
+    assert.equal(await h.locator('#profile-milestones li.no').count(), 1);
+    assert.match((await h.textContent('#profile-milestones li.no'))!, /First full kilometre.*not yet/);
+    await h.click('#profile-close');
+    assert.equal(await h.isVisible('#profile'), false);
+    await h.focus('.card[data-id="sample-1"]');
+    await h.keyboard.press('Enter');
+    assert.equal(await h.textContent('#profile-name'), 'Pip');
+    await h.click('#profile-exit');
+    assert.equal(await h.isVisible('#sample-banner'), false);
+    assert.deepEqual(traffic.sockets, 0);
+    await h.close();
+  });
+
+  await step('the profile link and the team sample employee make no relay traffic', async () => {
+    const h = await context.newPage();
+    watch(h, 'profile link host');
+    const traffic = relayTraffic(h);
+    await h.goto(url + '/?profile=1');
+    assert.equal(await h.textContent('#profile-name'), 'Pebble');
+    await h.close();
+    assert.deepEqual(traffic, { requests: [], sockets: 0 });
+
+    const t = await context.newPage();
+    watch(t, 'team host');
+    await t.setViewportSize({ width: 1280, height: 800 });
+    await t.goto(url + '/');
+    await t.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    assert.equal(await t.isVisible('#sample-teammate'), false);
+    await t.click('button[data-mode=team]');
+    const seen = relayTraffic(t);
+    await t.click('#sample-teammate');
+    assert.equal(await t.textContent('#profile-name'), 'Asha');
+    assert.equal(await t.textContent('#profile-streak'), '5');
+    assert.equal(await t.locator('#profile-weeks .bar-col').count(), 6);
+    assert.match((await t.textContent('#profile-note'))!, /^Asha has walked 5 weeks in a row/);
+    assert.equal(await t.isVisible('#profile-class'), false);
+    await t.screenshot({ path: `${SHOTS}/teammate-1280x800.png` });
+    await t.click('#profile-close');
+    assert.deepEqual(seen.requests, []);
+    await t.close();
+  });
+
+  await step('the profile fits a phone width', async () => {
+    const h = await context.newPage();
+    watch(h, 'phone profile');
+    await h.setViewportSize({ width: 390, height: 844 });
+    await h.goto(url + '/?profile=1');
+    assert.equal(await h.textContent('#profile-name'), 'Pebble');
+    assert.ok(await h.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1 && document.querySelector('#profile .report-card')!.scrollWidth <= document.querySelector('#profile .report-card')!.clientWidth + 1), 'no sideways scroll');
+    await h.screenshot({ path: `${SHOTS}/profile-390x844.png` });
+    await h.close();
+  });
+
   await step('no page errors', async () => { assert.deepEqual(errors, []); });
 } finally {
   await browser.close();

@@ -20,6 +20,7 @@ Camera access needs a secure context: `localhost` works, a phone on the network 
 ## Try it without phones
 
 - Host page: "See a sample class" (or `/?sample=1`) plays 8 made-up students walking for 90 s, with the teacher prompts, sample answers and a final class report. `samplespeed=10` plays it ten times faster. It makes no relay requests and is never mixed with a real room; Exit returns to the real room.
+- Sample profiles: "See a sample student" (or `/?profile=1`) opens one student's profile with six walks over three weeks, records, milestones and answers. "See their class" moves into the sample class, and its report adds a "Class over 3 weeks" section. Cards and report rows open any student's profile. In Team mode, "See a sample teammate" shows weekly walks and a streak. All of it is offline.
 - Phone page: "Try a sample walk" (or `join.html?sample=1`) feeds a scripted walker through the real measuring code, with an animated stick figure in place of the camera.
 
 ## How it measures
