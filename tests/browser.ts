@@ -26,7 +26,7 @@ const MOTION_STUB = `
 `;
 
 function startServer(): Promise<{ proc: ChildProcess; url: string }> {
-  const proc = spawn('perl', ['-e', 'alarm 280; exec @ARGV', 'node', 'server.mjs', '--production', '--port', '0'], { cwd: import.meta.dirname + '/..', stdio: ['ignore', 'pipe', 'inherit'] });
+  const proc = spawn('perl', ['-e', 'alarm 1500; exec @ARGV', 'node', 'server.mjs', '--production', '--port', '0'], { cwd: import.meta.dirname + '/..', stdio: ['ignore', 'pipe', 'inherit'] });
   return new Promise((ok, fail) => {
     proc.stdout!.on('data', (d) => { const m = /listening (http:\/\/localhost:\d+)/.exec(String(d)); if (m) ok({ proc, url: m[1] }); });
     proc.on('exit', () => fail(new Error('server exited')));
@@ -37,6 +37,7 @@ const results: string[] = [];
 let failures = 0;
 async function step(name: string, fn: () => Promise<void>) {
   try { await fn(); results.push(`ok   ${name}`); } catch (e) { failures++; results.push(`FAIL ${name}\n     ${(e as Error).message}`); }
+  if (process.env.KM_PROGRESS) console.error(results[results.length - 1]);
 }
 const num = (s: string | null) => Number(/[0-9]+(\.[0-9]+)?/.exec(String(s))![0]);
 const metres = (s: string | null) => num(s) * (/km/.test(String(s)) ? 1000 : 1);
@@ -879,9 +880,8 @@ try {
     await feed(p, walk({ seconds: 3, step: 0.5, cadence: 2, seed: 9 }));
     await h.page.waitForFunction(() => document.querySelectorAll('.lrow').length === 1, null, { timeout: 8000 });
     await p.reload();
-    assert.equal(await p.inputValue('#name'), 'Remy');
-    assert.equal(await p.inputValue('#team'), 'Cebu');
-    await p.click('#name-next');
+    await p.waitForSelector('#go', { state: 'visible', timeout: 8000 });
+    assert.match((await p.textContent('#rejoin'))!, /Tap Start to rejoin/);
     await p.click('#go');
     await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
     await h.page.waitForTimeout(800);
@@ -921,7 +921,7 @@ try {
 
   await step('an ended room shows the player an ended screen with a way back', async () => {
     const eh = await startHost(DESKTOP, 'class', 'ended host');
-    const p = await mkpage(PHONE, 'ended', `window.WebSocket = class { constructor(){ setTimeout(()=>{ this.readyState=1; this.onopen&&this.onopen(); setTimeout(()=>{ this.readyState=3; this.onclose&&this.onclose({code:4001}); }, 300); }, 50); } send(){} close(){} };`);
+    const p = await mkpage(PHONE, 'ended', `window.WebSocket = class { constructor(){ setTimeout(()=>{ this.readyState=1; this.onopen&&this.onopen(); this.onmessage&&this.onmessage({data:JSON.stringify({v:1,type:'welcome',id:'1',name:'Ana',team:null,color:'#ff4d6d',resume:'k',host:true})}); setTimeout(()=>{ this.readyState=3; this.onclose&&this.onclose({code:4001}); }, 300); }, 50); } send(){} close(){} };`);
     await p.goto(`${url}/join.html?code=${eh.code}&test=1&nocam=1`);
     await p.fill('#name', 'Ana'); await p.click('#name-next'); await p.click('#go');
     await p.waitForFunction(() => !document.getElementById('over')!.hidden, null, { timeout: 5000 });
@@ -931,6 +931,590 @@ try {
     await p.close();
     await eh.page.close();
   });
+
+  // ---------- back navigation ----------
+  const NAV = process.env.NAV_SHOT_DIR || `${SHOTS}/nav`;
+  mkdirSync(NAV, { recursive: true });
+  const navRows: string[] = [];
+  const nshot = async (p: Page, name: string) => { await p.waitForTimeout(500); await p.screenshot({ path: `${NAV}/${name}.png` }); };
+  const settle = (p: Page, ms = 300) => p.waitForTimeout(ms);
+  const goBack = async (p: Page) => { await p.goBack(); await settle(p); };
+  const goForward = async (p: Page) => { await p.goForward(); await settle(p); };
+  const histLen = (p: Page) => p.evaluate(() => history.length);
+  const inView = (p: Page, sel: string) => p.evaluate((s) => {
+    const e = document.querySelector(s) as HTMLElement | null;
+    if (!e) return false;
+    const r = e.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8 || r.left < -1 || r.top < -1 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1) return false;
+    const t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!t && (e === t || e.contains(t) || t.contains(e));
+  }, sel);
+  const pstep = (p: Page) => p.evaluate(() => {
+    for (const id of ['code', 'name', 'mode']) if (!(document.getElementById('s-' + id) as HTMLElement).hidden) return id;
+    if (!document.getElementById('over')!.hidden) return 'over';
+    return !document.getElementById('play')!.hidden ? 'play' : 'none';
+  });
+  const hostScreen = (p: Page) => p.evaluate(() => document.body.dataset.view);
+  const navStep = async (vpTag: string, screen: string, how: { control: string; back: string; reload: string }, fn: () => Promise<void>) => {
+    const before = failures;
+    await step(`[${vpTag}] nav: ${screen}`, fn);
+    navRows.push(`| ${vpTag} | ${screen} | ${how.control} | ${how.back} | ${how.reload} | ${failures === before ? 'PASS' : 'FAIL'} |`);
+  };
+  const fullWalk = (t0 = 0) => walk({ seconds: 10, step: 0.55, cadence: 1.9, pxPerM: 150, x0: 20, noiseMetres: 0.008, seed: 11, t0 });
+  const hist = (p: Page) => p.evaluate(() => ({ km: history.state?.km, ov: history.state?.ov, d: history.state?.d }));
+  const REC = `(() => { const g = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices); window.__streams = []; navigator.mediaDevices.getUserMedia = async (c) => { const s = await g(c); window.__streams.push(s); return s; }; })();`;
+  const WS_ENDED = `window.WebSocket = class { constructor(){ setTimeout(()=>{ this.readyState=1; this.onopen&&this.onopen(); this.onmessage&&this.onmessage({data:JSON.stringify({v:1,type:'welcome',id:'1',name:'Ana',team:null,color:'#ff4d6d',resume:'k',host:true})}); setTimeout(()=>{ this.readyState=3; this.onclose&&this.onclose({code:4001}); }, 300); }, 50); } send(){} close(){} };`;
+
+  for (const [vp, tag] of [[PHONE, '390'], [DESKTOP, '1280']] as const) {
+    // ----- player steps -----
+    await navStep(tag, 'player code, name, mode steps', { control: '#back (name, mode)', back: 'one step back, forward harmless', reload: 'stays on the same step' }, async () => {
+      const h = await startHost(DESKTOP, 'class', 'nav host');
+      const p = await mkpage(vp, 'nav steps');
+      await p.goto(`${url}/join.html?test=1&nocam=1`);
+      assert.equal(await pstep(p), 'code');
+      assert.equal(await p.isVisible('#back'), false, 'no back on the very first screen');
+      await p.fill('#code-in', h.code);
+      await p.keyboard.press('Enter');
+      await p.waitForSelector('#name', { state: 'visible', timeout: 8000 });
+      assert.equal(await pstep(p), 'name');
+      assert.equal(await p.evaluate(() => document.activeElement?.tagName), 'H1', 'focus moves to the heading');
+      assert.equal(await inView(p, '#back'), true, 'name back visible');
+      await nshot(p, `player-name-back-${tag}`);
+      await p.click('#name-next');
+      assert.equal(await pstep(p), 'mode');
+      assert.equal(await inView(p, '#back'), true, 'mode back visible');
+      assert.equal(await inView(p, '#go'), true);
+      await nshot(p, `player-mode-back-${tag}`);
+      const L = await histLen(p);
+      await p.click('#back');
+      await settle(p);
+      assert.equal(await pstep(p), 'name');
+      assert.equal(await histLen(p), L, 'history length unchanged by Back');
+      await p.click('#name-next');
+      await goBack(p); assert.equal(await pstep(p), 'name');
+      await goBack(p); assert.equal(await pstep(p), 'code');
+      await goForward(p); assert.equal(await pstep(p), 'name');
+      await goForward(p); assert.equal(await pstep(p), 'mode');
+      await goBack(p); assert.equal(await pstep(p), 'name');
+      await p.reload();
+      await p.waitForSelector('#name', { state: 'visible', timeout: 8000 });
+      assert.equal(await pstep(p), 'name');
+      if (!(await inView(p, '#back'))) results.push(`     (note [${tag}]: after a reload on the name step reached by typing a code, the name step is first and has no Back to the code step)`);
+      await p.click('#name-next');
+      await p.reload();
+      await p.waitForSelector('#go', { state: 'visible', timeout: 8000 });
+      assert.equal(await pstep(p), 'mode');
+      for (let i = 0; i < 12; i++) { await p.goBack().catch(() => null); await p.goForward().catch(() => null); }
+      await settle(p, 500);
+      assert.notEqual(await pstep(p), 'none', 'rapid back and forward leaves a real screen');
+      await p.close(); await h.page.close();
+    });
+
+    await navStep(tag, 'player link with code (name first) and not-found code', { control: 'none on first screen; code field editable on error', back: 'leaves app from first screen (not tested)', reload: 'name stays; not found stays on code' }, async () => {
+      const h = await startHost(DESKTOP, 'class', 'nav host 2');
+      const p = await mkpage(vp, 'nav link');
+      await p.goto(`${url}/join.html?code=${h.code}&test=1&nocam=1`);
+      assert.equal(await pstep(p), 'name');
+      assert.equal(await p.isVisible('#back'), false);
+      await p.click('#name-next');
+      assert.equal(await inView(p, '#back'), true);
+      await p.click('#back');
+      await settle(p);
+      assert.equal(await pstep(p), 'name');
+      await p.reload();
+      await p.waitForSelector('#name', { state: 'visible', timeout: 8000 });
+      assert.equal(await pstep(p), 'name');
+      await p.close();
+      const n = await mkpage(vp, 'nav not found');
+      await n.goto(`${url}/join.html?code=ABCDE&test=1&nocam=1`);
+      await n.waitForFunction(() => /No walk found/.test(document.getElementById('code-err')!.textContent!), null, { timeout: 8000 });
+      assert.equal(await pstep(n), 'code');
+      assert.equal(await inView(n, '#code-go'), true, 'a way onward is visible');
+      await nshot(n, `player-notfound-${tag}`);
+      await n.reload();
+      await n.waitForSelector('#code-in', { state: 'visible', timeout: 8000 });
+      assert.equal(await pstep(n), 'code', 'reload after not found stays on a usable code step');
+      await n.fill('#code-in', h.code);
+      await n.keyboard.press('Enter');
+      await n.waitForSelector('#name', { state: 'visible', timeout: 8000 });
+      await n.close(); await h.page.close();
+    });
+
+    await navStep(tag, 'player framing and live (leave guard)', { control: '#leave + #leave-dialog (#leave-yes/#leave-no), Esc = keep', back: 'Back re-pushes and asks; No keeps counting; Yes goes to mode step', reload: 'mode step prefilled with Tap Start to rejoin' }, async () => {
+      const h = await startHost(DESKTOP, 'class', 'guard host');
+      const p = await join(h.code, { name: 'Guard', vp });
+      assert.equal(await p.getAttribute('#play', 'data-stage'), 'framing');
+      assert.equal(await inView(p, '#leave'), true, 'leave visible in framing');
+      const L = await histLen(p);
+      await goBack(p);
+      assert.equal(await p.isVisible('#leave-dialog'), true, 'Back at framing asks');
+      assert.match((await p.textContent('#leave-title'))!, /Leave the walk\?/);
+      assert.equal(await p.evaluate(() => (window as any).__kmwalk.info.screen), 'play');
+      assert.equal(await inView(p, '#leave-yes'), true);
+      assert.equal(await inView(p, '#leave-no'), true);
+      await nshot(p, `player-leave-dialog-${tag}`);
+      await p.keyboard.press('Escape');
+      assert.equal(await p.isVisible('#leave-dialog'), false, 'Esc means keep walking');
+      assert.equal(await p.getAttribute('#play', 'data-stage'), 'framing');
+      await p.click('#leave');
+      assert.equal(await p.isVisible('#leave-dialog'), true, 'Leave button asks too');
+      await p.click('#leave-no');
+      assert.equal(await p.isVisible('#leave-dialog'), false);
+      const full = fullWalk();
+      await feed(p, full.slice(0, 30));
+      assert.equal(await p.getAttribute('#play', 'data-stage'), 'live');
+      assert.equal(await inView(p, '#leave'), true, 'leave visible in live');
+      await nshot(p, `player-live-leave-${tag}`);
+      let prev = await p.evaluate(() => (window as any).__kmwalk.reading.steps);
+      for (let i = 1; i < 10; i++) {
+        await feed(p, full.slice(i * 30, i * 30 + 30));
+        await p.waitForTimeout(1000);
+        if (i === 3) {
+          await goBack(p);
+          assert.equal(await p.isVisible('#leave-dialog'), true, 'Back in live asks');
+          assert.equal(await p.evaluate(() => location.hash), '#play', 'still on the live entry');
+          await p.click('#leave-no');
+          const s = await p.evaluate(() => (window as any).__kmwalk.reading.steps);
+          assert.ok(s >= prev);
+          prev = s;
+        }
+      }
+      const after = await p.evaluate(() => (window as any).__kmwalk.reading.steps);
+      assert.ok(after > prev, `steps keep increasing after No: ${prev} -> ${after}`);
+      assert.equal(await histLen(p), L, 'history did not grow while the walk re-rendered for 10 s');
+      assert.equal(await p.evaluate(() => (window as any).__kmwalk.info.screen), 'play');
+      await goBack(p);
+      await p.click('#leave-yes');
+      await settle(p, 500);
+      assert.equal(await pstep(p), 'mode', 'Yes goes to the mode step');
+      await h.page.waitForFunction(() => document.querySelectorAll('.lrow.gone').length === 1, null, { timeout: 8000 });
+      await goForward(p);
+      assert.notEqual(await pstep(p), 'play', 'forward does not resume a walk');
+      assert.notEqual(await pstep(p), 'none');
+      await p.close(); await h.page.close();
+    });
+
+    await navStep(tag, 'player reload mid-walk and rejoin', { control: '#rejoin note + #go', back: 'n/a', reload: 'mode step prefilled, Start resumes same person' }, async () => {
+      const h = await startHost(DESKTOP, 'class', 'rejoin host');
+      const p = await join(h.code, { name: 'Rel', team: 'Cebu', cm: 130, vp });
+      await feed(p, fullWalk().slice(0, 120));
+      await h.page.waitForFunction(() => Number(document.querySelector('.lrow [data-k=steps]')?.textContent) >= 3, null, { timeout: 8000 });
+      const before = await h.page.textContent('.lrow [data-k=steps]');
+      await p.reload();
+      await p.waitForSelector('#go', { state: 'visible', timeout: 8000 });
+      assert.equal(await pstep(p), 'mode');
+      assert.match((await p.textContent('#rejoin'))!, /Tap Start to rejoin/);
+      assert.equal(await p.isVisible('#rejoin'), true);
+      assert.equal(await p.inputValue('#cm'), '130');
+      assert.equal(await p.evaluate(() => (document.getElementById('mode') as HTMLInputElement).value), 'camera');
+      assert.equal(await inView(p, '#go'), true);
+      await nshot(p, `player-rejoin-${tag}`);
+      await p.click('#back');
+      await settle(p);
+      assert.equal(await p.inputValue('#name'), 'Rel');
+      assert.equal(await p.inputValue('#team'), 'Cebu');
+      await p.click('#name-next');
+      await p.click('#go');
+      await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
+      await h.page.waitForTimeout(800);
+      assert.equal(await h.page.locator('.lrow').count(), 1, 'same person, one row');
+      assert.equal(await p.textContent('#who'), 'Rel');
+      assert.equal(await p.textContent('#team-chip'), 'Cebu');
+      assert.ok(Number(before) >= 3);
+      await p.close(); await h.page.close();
+    });
+
+    await navStep(tag, 'player error states (camera blocked, motion unavailable, ended)', { control: '#leave, #err-actions, #again', back: 'Back from error goes to mode step, no dialog', reload: 'mode step with rejoin note' }, async () => {
+      const h = await startHost(DESKTOP, 'class', 'err host');
+      const cam = await mkpage(vp, 'cam blocked', `navigator.mediaDevices.getUserMedia = () => Promise.reject(new Error('no'));`);
+      await cam.goto(`${url}/join.html?code=${h.code}&test=1`);
+      await cam.fill('#name', 'Blocked'); await cam.click('#name-next'); await cam.click('#go');
+      await cam.waitForFunction(() => document.getElementById('play')!.dataset.stage === 'error', null, { timeout: 8000 });
+      assert.equal(await inView(cam, '#err-panel'), true);
+      assert.equal(await inView(cam, '#err-actions button'), true, 'a way onward in the error');
+      assert.equal(await inView(cam, '#leave'), true);
+      await nshot(cam, `player-camera-blocked-${tag}`);
+      await cam.click('#leave');
+      await settle(cam);
+      assert.equal(await cam.isVisible('#leave-dialog'), false, 'no dialog in the error state');
+      assert.equal(await pstep(cam), 'mode');
+      await cam.click('#go');
+      await cam.waitForFunction(() => document.getElementById('play')!.dataset.stage === 'error', null, { timeout: 8000 });
+      await goBack(cam);
+      assert.equal(await cam.isVisible('#leave-dialog'), false);
+      assert.equal(await pstep(cam), 'mode');
+      await cam.click('#go');
+      await cam.waitForFunction(() => document.getElementById('play')!.dataset.stage === 'error', null, { timeout: 8000 });
+      await cam.reload();
+      await cam.waitForSelector('#go', { state: 'visible', timeout: 8000 });
+      assert.equal(await pstep(cam), 'mode');
+      await cam.close();
+
+      const mo = await mkpage(vp, 'motion off', `window.DeviceMotionEvent = { requestPermission: async () => 'denied' };`);
+      await mo.goto(`${url}/join.html?code=${h.code}&test=1`);
+      await mo.fill('#name', 'NoMotion'); await mo.click('#name-next'); await mo.click('.opt[data-mode=motion]'); await mo.click('#go');
+      await mo.waitForFunction(() => document.getElementById('play')!.dataset.stage === 'error', null, { timeout: 8000 });
+      assert.equal(await inView(mo, '#err-actions button'), true);
+      assert.match((await mo.textContent('#err-actions'))!, /Use camera instead/);
+      assert.equal(await inView(mo, '#leave'), true);
+      await nshot(mo, `player-motion-error-${tag}`);
+      await mo.click('#leave');
+      await settle(mo);
+      assert.equal(await pstep(mo), 'mode');
+      await mo.close();
+
+      const end = await mkpage(vp, 'ended nav', WS_ENDED);
+      await end.goto(`${url}/join.html?code=${h.code}&test=1&nocam=1`);
+      await end.fill('#name', 'Ana'); await end.click('#name-next'); await end.click('#go');
+      await end.waitForFunction(() => !document.getElementById('over')!.hidden, null, { timeout: 5000 });
+      assert.equal(await inView(end, '#again'), true);
+      await nshot(end, `player-ended-${tag}`);
+      await end.click('#again');
+      await settle(end);
+      assert.equal(await pstep(end), 'code');
+      assert.equal(await inView(end, '#code-in'), true);
+      await end.close();
+      const end2 = await mkpage(vp, 'ended nav 2', WS_ENDED);
+      await end2.goto(`${url}/join.html?code=${h.code}&test=1&nocam=1`);
+      await end2.fill('#name', 'Ana'); await end2.click('#name-next'); await end2.click('#go');
+      await end2.waitForFunction(() => !document.getElementById('over')!.hidden, null, { timeout: 5000 });
+      await goBack(end2);
+      assert.notEqual(await pstep(end2), 'none', 'Back from the ended screen lands on a screen');
+      assert.notEqual(await pstep(end2), 'over');
+      await end2.reload();
+      await settle(end2, 500);
+      assert.notEqual(await pstep(end2), 'none');
+      await end2.close(); await h.page.close();
+    });
+
+    await navStep(tag, 'player sample walk (from a step and direct link)', { control: '#sample-stop, #leave', back: 'back to the step it started from, direct link goes to first step', reload: 'origin step' }, async () => {
+      const p = await mkpage(vp, 'sample nav');
+      await p.goto(`${url}/join.html`);
+      await p.click('#sample-walk');
+      await p.waitForFunction(() => !document.getElementById('play')!.hidden, null, { timeout: 5000 });
+      assert.equal(await inView(p, '#sample-stop'), true);
+      assert.equal(await inView(p, '#leave'), true);
+      await nshot(p, `player-sample-stop-${tag}`);
+      await goBack(p);
+      assert.equal(await pstep(p), 'code', 'Back goes to the origin step');
+      assert.equal(await p.isVisible('#leave-dialog'), false);
+      await p.click('#sample-walk');
+      await p.waitForFunction(() => !document.getElementById('play')!.hidden, null, { timeout: 5000 });
+      await p.click('#sample-stop');
+      await settle(p);
+      assert.equal(await pstep(p), 'code');
+      await p.click('#sample-walk');
+      await p.waitForFunction(() => !document.getElementById('play')!.hidden, null, { timeout: 5000 });
+      await p.click('#leave');
+      await settle(p);
+      assert.equal(await pstep(p), 'code');
+      await p.click('#sample-walk');
+      await p.waitForFunction(() => !document.getElementById('play')!.hidden, null, { timeout: 5000 });
+      await p.reload();
+      await settle(p, 600);
+      assert.equal(await pstep(p), 'code', 'reload mid sample lands on the origin step');
+      await p.close();
+
+      const d = await mkpage(vp, 'sample direct');
+      await d.goto(`${url}/join.html?sample=1`);
+      await d.waitForFunction(() => !document.getElementById('play')!.hidden, null, { timeout: 5000 });
+      assert.equal(await inView(d, '#sample-stop'), true);
+      await goBack(d);
+      assert.ok(/join\.html/.test(d.url()), `still in the app: ${d.url()}`);
+      assert.equal(await pstep(d), 'code', 'Back goes to the first real step');
+      await d.close();
+      const d2 = await mkpage(vp, 'sample direct 2');
+      await d2.goto(`${url}/join.html?sample=1`);
+      await d2.waitForFunction(() => !document.getElementById('play')!.hidden, null, { timeout: 5000 });
+      await d2.click('#sample-stop');
+      await settle(d2);
+      assert.equal(await pstep(d2), 'code');
+      await d2.reload();
+      await settle(d2, 500);
+      assert.equal(await pstep(d2), 'code', 'no sample restart after stopping');
+      await d2.close();
+    });
+
+    // ----- host -----
+    await navStep(tag, 'host lobby and live (leave guard, return to walk)', { control: '#nav-back -> #leave (#leave-yes/#leave-no), Esc = stay', back: 'Back asks; Stay keeps; Leave goes to start with Return to walk CODE', reload: 'resumes room (lobby or live)' }, async () => {
+      const p = await mkpage(vp, 'host nav');
+      const posts: string[] = [];
+      p.on('request', (r) => { if (r.method() === 'POST' && /\/rooms$/.test(new URL(r.url()).pathname)) posts.push(r.url()); });
+      await p.goto(url + '/');
+      await p.waitForSelector('#start-class', { state: 'visible' });
+      assert.equal(await p.isVisible('#nav-back'), false, 'no back on start');
+      assert.equal(await p.isVisible('#return-walk'), false);
+      await p.click('#start-class');
+      await p.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+      const code = (await p.textContent('#code'))!;
+      assert.equal(await p.evaluate(() => document.activeElement?.id), 'lobby-title');
+      assert.equal(await inView(p, '#nav-back'), true, 'lobby back visible');
+      await nshot(p, `host-lobby-back-${tag}`);
+      const L = await histLen(p);
+      await p.click('#nav-back');
+      assert.equal(await p.isVisible('#leave'), true);
+      assert.equal(await inView(p, '#leave-yes'), true);
+      assert.equal(await inView(p, '#leave-no'), true);
+      await nshot(p, `host-leave-dialog-${tag}`);
+      await p.keyboard.press('Escape');
+      assert.equal(await p.isVisible('#leave'), false, 'Esc means stay');
+      assert.equal(await hostScreen(p), 'lobby');
+      await goBack(p);
+      assert.equal(await p.isVisible('#leave'), true, 'browser Back asks');
+      assert.equal(await hostScreen(p), 'lobby');
+      await p.click('#leave-no');
+      assert.equal(await p.isVisible('#leave'), false);
+      assert.equal((await hist(p)).km, 'room', 'room entry re-pushed');
+      assert.equal(await histLen(p), L, 'history bounded');
+      await goBack(p);
+      await p.click('#leave-yes');
+      await settle(p);
+      assert.equal(await hostScreen(p), 'start');
+      assert.equal(await p.isVisible('#start-class'), true);
+      assert.equal(await inView(p, '#return-walk'), true);
+      assert.equal((await p.textContent('#return-walk'))!.trim(), `Return to walk ${code}`);
+      await nshot(p, `host-return-walk-${tag}`);
+      await p.reload();
+      await p.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 }).catch(() => {});
+      assert.ok(['start', 'lobby'].includes((await hostScreen(p))!), 'reload after leaving is a usable screen');
+      if ((await hostScreen(p)) === 'start') {
+        assert.equal(await inView(p, '#return-walk'), true);
+        await p.click('#return-walk');
+      }
+      await p.waitForFunction(() => document.body.dataset.view === 'lobby', null, { timeout: 5000 });
+      assert.equal(await p.textContent('#code'), code, 'same room');
+      assert.equal(posts.length, 1, 'no new room created');
+      const raw = await rawPlayer(code, 'Hostnav Hal');
+      raw.set({ steps: 40, dist: 20, speed: 1 });
+      await p.waitForFunction(() => document.body.dataset.view === 'live', null, { timeout: 8000 });
+      await p.click('#nav-back');
+      await p.click('#leave-yes');
+      await settle(p);
+      assert.equal(await hostScreen(p), 'start');
+      await p.click('#return-walk');
+      await p.waitForFunction(() => document.body.dataset.view === 'live', null, { timeout: 5000 });
+      assert.equal(await inView(p, '#nav-back'), true, 'live back visible');
+      await nshot(p, `host-live-back-${tag}`);
+      await p.reload();
+      await p.waitForFunction(() => document.body.dataset.view === 'live', null, { timeout: 15000 });
+      assert.equal(posts.length, 1);
+      const L2 = await histLen(p);
+      for (let i = 0; i < 10; i++) { raw.set({ steps: 40 + i * 5, dist: 20 + i * 3 }); await p.waitForTimeout(1000); }
+      assert.equal(await histLen(p), L2, 'history does not grow while the board re-renders');
+      for (let i = 0; i < 10; i++) { await p.goBack().catch(() => null); await p.goForward().catch(() => null); }
+      await settle(p, 500);
+      assert.ok(['start', 'lobby', 'live'].includes((await hostScreen(p))!));
+      await p.close();
+    });
+
+    await navStep(tag, 'host overlays (report, start again confirm)', { control: '#report-x, #report-close, #confirm-no; Esc', back: 'Back closes the overlay, Forward reopens harmlessly', reload: 'base screen without overlay' }, async () => {
+      const h = await startHost(vp, 'class', 'overlay host');
+      const raw = await rawPlayer(h.code, 'Over Ollie');
+      raw.set({ steps: 30, dist: 15, speed: 1 });
+      await h.page.waitForFunction(() => document.body.dataset.view === 'live', null, { timeout: 8000 });
+      const p = h.page;
+      await p.click('#report-open');
+      assert.equal(await p.isVisible('#report'), true);
+      assert.equal(await inView(p, '#report-x'), true, 'report close visible');
+      const closeSeen = await inView(p, '#report-close');
+      await nshot(p, `host-report-close-${tag}`);
+      await goBack(p);
+      assert.equal(await p.isVisible('#report'), false, 'Back closes the report');
+      assert.equal(await hostScreen(p), 'live');
+      await goForward(p);
+      assert.equal(await hostScreen(p), 'live');
+      if (await p.isVisible('#report')) await goBack(p);
+      await p.click('#report-open');
+      await p.keyboard.press('Escape');
+      assert.equal(await p.isVisible('#report'), false, 'Esc closes the report');
+      await p.click('#report-open');
+      await p.click('#report-x');
+      assert.equal(await p.isVisible('#report'), false);
+      await p.click('#report-open');
+      if (closeSeen) { await p.click('#report-close'); assert.equal(await p.isVisible('#report'), false); }
+      await p.click('#report-open');
+      await p.reload();
+      await p.waitForFunction(() => document.body.dataset.view === 'live', null, { timeout: 15000 });
+      assert.equal(await p.isVisible('#report'), false, 'reload does not strand a modal');
+      const before = num(await p.textContent('#total-num'));
+      await p.click('#reset');
+      assert.equal(await p.isVisible('#confirm'), true);
+      assert.equal(await inView(p, '#confirm-no'), true);
+      assert.equal(await inView(p, '#confirm-yes'), true);
+      await nshot(p, `host-confirm-${tag}`);
+      await p.keyboard.press('Escape');
+      assert.equal(await p.isVisible('#confirm'), false, 'Esc in a confirm means No');
+      assert.equal(num(await p.textContent('#total-num')), before, 'numbers kept');
+      await p.click('#reset');
+      await goBack(p);
+      assert.equal(await p.isVisible('#confirm'), false, 'Back closes the confirm');
+      assert.equal(num(await p.textContent('#total-num')), before);
+      await p.click('#reset');
+      await p.click('#confirm-no');
+      assert.equal(await p.isVisible('#confirm'), false);
+      assert.equal(num(await p.textContent('#total-num')), before);
+      if (closeSeen === false) results.push(`     (note [${tag}]: #report-close is not in the viewport until the report is scrolled; #report-x is)`);
+      await p.close();
+    });
+
+    await navStep(tag, 'host sample class, report and profiles', { control: '#nav-back, #sample-exit, #report-x, #profile-x, #profile-exit', back: 'one screen per Back: profile, report, sample, start', reload: 'sample restarts (state sample)' }, async () => {
+      const p = await mkpage(vp, 'sample host nav');
+      await p.goto(url + '/?samplespeed=30');
+      await p.waitForSelector('#sample-start', { state: 'visible' });
+      const L = await histLen(p);
+      await p.click('#sample-start');
+      await p.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
+      assert.equal(await inView(p, '#nav-back'), true);
+      assert.equal(await histLen(p), L + 1, 'one entry for the sample');
+      await nshot(p, `host-sample-back-${tag}`);
+      await goBack(p);
+      assert.equal(await hostScreen(p), 'start');
+      assert.equal(await p.isVisible('#sample-banner'), false);
+      await goForward(p);
+      assert.equal(await hostScreen(p), 'live');
+      await p.click('#nav-back');
+      await settle(p, 400);
+      assert.equal(await hostScreen(p), 'start');
+      await p.click('#sample-start');
+      await p.waitForFunction(() => !document.getElementById('report')!.hidden, null, { timeout: 15000 });
+      assert.equal(await inView(p, '#report-x'), true);
+      await p.click('#report-table tr[data-name="Mango"]');
+      assert.equal(await p.isVisible('#profile'), true);
+      assert.equal(await inView(p, '#profile-x'), true);
+      assert.equal(await inView(p, '#profile-exit'), true);
+      await nshot(p, `host-profile-close-${tag}`);
+      await goBack(p);
+      assert.equal(await p.isVisible('#profile'), false, 'Back closes the profile');
+      assert.equal(await p.isVisible('#report'), true, 'and lands on the report');
+      await p.click('#report-table tr[data-name="Nova"]');
+      await p.keyboard.press('Escape');
+      assert.equal(await p.isVisible('#profile'), false, 'Esc closes the profile');
+      await goBack(p);
+      assert.equal(await p.isVisible('#report'), false, 'Back closes the report');
+      assert.equal(await p.isVisible('#sample-banner'), true, 'still in the sample');
+      await goBack(p);
+      assert.equal(await hostScreen(p), 'start', 'Back leaves the sample');
+      await p.close();
+
+      const q = await mkpage(vp, 'student host nav');
+      await q.goto(url + '/?samplespeed=30');
+      await q.click('#sample-student');
+      assert.equal(await q.isVisible('#profile'), true);
+      assert.equal(await inView(q, '#profile-x'), true);
+      await goBack(q);
+      assert.equal(await q.isVisible('#profile'), false);
+      assert.equal(await hostScreen(q), 'start');
+      await q.click('#sample-student');
+      await q.keyboard.press('Escape');
+      assert.equal(await q.isVisible('#profile'), false, 'Esc closes the sample student');
+      await q.click('#sample-student');
+      await q.click('#profile-class');
+      await q.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
+      assert.equal(await inView(q, '#nav-back'), true);
+      await q.click('#nav-back');
+      await settle(q, 400);
+      assert.equal(await q.isVisible('#profile'), true, 'Back from their class returns to the profile');
+      await goBack(q);
+      assert.equal(await hostScreen(q), 'start');
+      assert.equal(await q.isVisible('#profile'), false);
+      await q.reload();
+      await settle(q, 500);
+      assert.equal(await hostScreen(q), 'start');
+      assert.equal(await q.isVisible('#start-class'), true);
+      await q.close();
+    });
+
+    await navStep(tag, 'host deep links (?sample=1, ?profile=1) and create error', { control: '#nav-back, #profile-x, #start-error', back: 'goes to start, not out of the app', reload: 'sample restarts, profile goes to start' }, async () => {
+      const s = await mkpage(vp, 'deep sample');
+      await s.goto(url + '/?sample=1&samplespeed=30');
+      await s.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
+      assert.equal(await inView(s, '#nav-back'), true);
+      await goBack(s);
+      assert.ok(s.url().startsWith(url), `still in the app: ${s.url()}`);
+      assert.equal(await hostScreen(s), 'start');
+      assert.equal(await s.isVisible('#start-class'), true);
+      await s.goto(url + '/?sample=1&samplespeed=30');
+      await s.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
+      await s.reload();
+      await s.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
+      await s.click('#nav-back');
+      await settle(s, 400);
+      assert.equal(await hostScreen(s), 'start');
+      await s.close();
+
+      const d = await mkpage(vp, 'deep profile');
+      await d.goto(url + '/?profile=1');
+      assert.equal(await d.textContent('#profile-name'), 'Pebble');
+      assert.equal(await inView(d, '#profile-x'), true);
+      await goBack(d);
+      assert.ok(d.url().startsWith(url));
+      assert.equal(await d.isVisible('#profile'), false);
+      assert.equal(await hostScreen(d), 'start');
+      await d.goto(url + '/?profile=1');
+      await d.click('#profile-x');
+      await settle(d, 400);
+      assert.equal(await d.isVisible('#profile'), false);
+      assert.equal(await hostScreen(d), 'start');
+      await d.close();
+
+      const e = await mkpage(vp, 'create error');
+      let fail = true;
+      await e.route(/\/rooms$/, (route) => (fail && route.request().method() === 'POST' ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Server is busy"}' }) : route.continue()));
+      await e.goto(url + '/');
+      await e.click('#start-class');
+      await e.waitForSelector('#start-error', { state: 'visible', timeout: 5000 });
+      assert.equal(await inView(e, '#start-error'), true);
+      assert.equal(await e.isDisabled('#start-class'), false, 'can retry');
+      await nshot(e, `host-create-error-${tag}`);
+      fail = false;
+      await e.click('#start-class');
+      await e.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+      await e.close();
+    });
+
+    await navStep(tag, 'host room ended', { control: '#ended-new, #nav-back', back: 'Back asks, then start', reload: 'saved room cleared, start screen' }, async () => {
+      const p = await mkpage(vp, 'host ended', `(() => { const W = window.WebSocket; window.WebSocket = class { constructor(u){ if (!/role=host/.test(u)) return new W(u); setTimeout(()=>{ this.readyState=1; this.onopen&&this.onopen(); setTimeout(()=>{ this.readyState=3; this.onclose&&this.onclose({code:4001}); }, 400); }, 50); } send(){} close(){} }; })();`);
+      await p.goto(url + '/');
+      await p.click('#start-class');
+      await p.waitForSelector('#ended', { state: 'visible', timeout: 8000 });
+      assert.equal(await inView(p, '#ended-new'), true);
+      assert.equal(await inView(p, '#nav-back'), true);
+      await nshot(p, `host-ended-${tag}`);
+      await p.reload();
+      await settle(p, 600);
+      assert.equal(await hostScreen(p), 'start', 'reload after the room ended shows start');
+      assert.equal(await p.isVisible('#return-walk'), false);
+      await p.click('#start-class');
+      await p.waitForSelector('#ended', { state: 'visible', timeout: 8000 });
+      await p.click('#ended-new');
+      await settle(p, 400);
+      assert.equal(await hostScreen(p), 'start');
+      assert.equal(await p.isVisible('#start-class'), true);
+      assert.equal(await p.isVisible('#ended'), false);
+      await p.close();
+    });
+  }
+
+  await step('leaving a live camera walk stops the camera tracks and the socket, and the host shows offline', async () => {
+    const h = await startHost(DESKTOP, 'class', 'tracks host');
+    const p = await join(h.code, { name: 'Tracker', extra: '', vp: PHONE, init: REC });
+    await p.waitForFunction(() => (window as any).__kmwalk.info.frames > 3, null, { timeout: 120000 });
+    const live = await p.evaluate(() => (window as any).__streams.flatMap((s: MediaStream) => s.getTracks().map((t) => t.readyState)));
+    assert.ok(live.length > 0 && live.includes('live'), JSON.stringify(live));
+    await goBack(p);
+    assert.equal(await p.isVisible('#leave-dialog'), true);
+    await p.click('#leave-yes');
+    await settle(p, 600);
+    const ended = await p.evaluate(() => (window as any).__streams.flatMap((s: MediaStream) => s.getTracks().map((t) => t.readyState)));
+    assert.ok(ended.every((s: string) => s === 'ended'), JSON.stringify(ended));
+    assert.equal(await p.evaluate(() => (document.getElementById('video') as HTMLVideoElement).srcObject), null);
+    await h.page.waitForFunction(() => document.querySelectorAll('.lrow.gone').length === 1, null, { timeout: 8000 });
+    await p.close(); await h.page.close();
+  });
+
+  results.push('NAV TABLE (screen -> visible way back -> browser Back -> reload -> automated result)');
+  results.push('| viewport | screen | visible control | browser Back | reload | result |');
+  results.push(...navRows);
 
   await step('no page errors', async () => { assert.deepEqual(errors, []); });
   if (consoleErrors.length) results.push(`     (console errors seen: ${[...new Set(consoleErrors)].slice(0, 6).join(' | ')})`);
