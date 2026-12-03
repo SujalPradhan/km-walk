@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { chromium, type Page } from 'playwright';
+import WebSocket from 'ws';
 import { cutOff, walk } from './synth.ts';
 
 const SHOTS = process.env.SHOT_DIR || './test-output';
@@ -9,6 +10,19 @@ mkdirSync(SHOTS, { recursive: true });
 
 const STUBS = `
   try { Object.defineProperty(window, 'speechSynthesis', { value: { speak() {}, cancel() {}, getVoices() { return []; }, addEventListener() {} }, configurable: true }); } catch {}
+  try { window.Notification = class { static permission = 'denied'; static requestPermission() { return Promise.resolve('denied'); } }; } catch {}
+  try { window.AudioContext = window.webkitAudioContext = class { constructor() { this.state = 'running'; this.destination = {}; this.currentTime = 0; } createOscillator() { return { connect() {}, start() {}, stop() {}, frequency: { value: 0, setValueAtTime() {} }, type: '' }; } createGain() { return { connect() {}, gain: { value: 0, setValueAtTime() {}, exponentialRampToValueAtTime() {}, linearRampToValueAtTime() {} } }; } resume() { return Promise.resolve(); } close() { return Promise.resolve(); } }; } catch {}
+`;
+const MOTION_STUB = `
+  window.DeviceMotionEvent.requestPermission = async () => 'granted';
+  window.__shake = (hz, seconds) => new Promise((done) => {
+    const t0 = performance.now();
+    const id = setInterval(() => {
+      const t = (performance.now() - t0) / 1000;
+      window.dispatchEvent(new DeviceMotionEvent('devicemotion', { accelerationIncludingGravity: { x: 0, y: 0, z: 9.81 + 3 * Math.sin(2 * Math.PI * hz * t) } }));
+      if (t > seconds) { clearInterval(id); done(true); }
+    }, 16);
+  });
 `;
 
 function startServer(): Promise<{ proc: ChildProcess; url: string }> {
@@ -25,83 +39,182 @@ async function step(name: string, fn: () => Promise<void>) {
   try { await fn(); results.push(`ok   ${name}`); } catch (e) { failures++; results.push(`FAIL ${name}\n     ${(e as Error).message}`); }
 }
 const num = (s: string | null) => Number(/[0-9]+(\.[0-9]+)?/.exec(String(s))![0]);
+const metres = (s: string | null) => num(s) * (/km/.test(String(s)) ? 1000 : 1);
 const near = (v: number, truth: number, tol = 0.1) => assert.ok(Math.abs(v - truth) / truth <= tol, `${v} not within ${tol * 100}% of ${truth}`);
+const shot = async (p: Page, o: { path: string; fullPage?: boolean }) => { await p.waitForTimeout(700); await p.screenshot(o); };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const CODE = /^[A-Z2-9]{5}$/;
 
 const { proc, url } = await startServer();
 const browser = await chromium.launch({ headless: true, args: ['--mute-audio', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
-const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, permissions: ['camera'] });
-await context.addInitScript(STUBS);
 const errors: string[] = [];
-const watch = (p: Page, who: string) => { p.on('pageerror', (e) => errors.push(`${who}: ${e.message}`)); };
+const consoleErrors: string[] = [];
+const extraProcs: ChildProcess[] = [];
+const sockets: WebSocket[] = [];
+const timers: ReturnType<typeof setInterval>[] = [];
+
+const DESKTOP = { width: 1280, height: 800 }, PHONE = { width: 390, height: 844 };
+async function mkpage(vp: { width: number; height: number }, who: string, init = ''): Promise<Page> {
+  const context = await browser.newContext({ viewport: vp, permissions: ['camera'] });
+  await context.addInitScript(STUBS + init);
+  const p = await context.newPage();
+  p.on('pageerror', (e) => errors.push(`${who}: ${e.message}`));
+  p.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(`${who}: ${m.text()}`); });
+  return p;
+}
+const noHScroll = (p: Page) => p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1 && document.body.scrollWidth <= window.innerWidth + 1);
+const noVScroll = (p: Page) => p.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight + 1);
+
+async function startHost(vp = DESKTOP, kind: 'class' | 'team' = 'class', who = 'host', base = url) {
+  const p = await mkpage(vp, who);
+  await p.goto(base + '/');
+  await p.click(kind === 'team' ? '#start-team' : '#start-class');
+  await p.waitForFunction((re) => new RegExp(re).test(document.getElementById('code')!.textContent!), CODE.source, { timeout: 15000 });
+  await p.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+  return { page: p, code: (await p.textContent('#code'))! };
+}
+
+interface JoinOpts { name?: string; team?: string; teamFromUrl?: boolean; cm?: number; extra?: string; vp?: { width: number; height: number }; mode?: 'camera' | 'motion'; base?: string; init?: string }
+async function join(code: string, o: JoinOpts = {}) {
+  const p = await mkpage(o.vp ?? PHONE, o.name ?? 'player', o.init ?? '');
+  const team = o.team !== undefined && o.teamFromUrl ? `&team=${encodeURIComponent(o.team)}` : '';
+  await p.goto(`${o.base ?? url}/join.html?code=${code}&test=1${o.extra ?? '&nocam=1'}${team}`);
+  if (o.name !== undefined) await p.fill('#name', o.name);
+  if (o.team !== undefined && !o.teamFromUrl) await p.fill('#team', o.team);
+  await p.click('#name-next');
+  if (o.mode) await p.click(`.opt[data-mode=${o.mode}]`);
+  await p.fill('#cm', String(o.cm ?? 130));
+  await p.click('#go');
+  await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
+  return p;
+}
+const feed = (p: Page, frames: unknown) => p.evaluate((f) => (window as any).__kmwalk.feed(f), frames as any);
+
+async function rawPlayer(code: string, name: string | null, team?: string, base = url) {
+  const q = new URLSearchParams({ role: 'player', ...(name ? { name } : {}), ...(team ? { team } : {}) });
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/rooms/${code}/stream?${q}`, { headers: { Origin: base } });
+  sockets.push(ws);
+  const msgs: any[] = [];
+  ws.on('message', (d) => msgs.push(JSON.parse(String(d))));
+  await new Promise((ok, no) => { ws.on('open', ok); ws.on('error', no); });
+  for (let i = 0; i < 100 && !msgs.some((m) => m.type === 'welcome'); i++) await sleep(50);
+  const state = { steps: 0, dist: 0, speed: 1, step: 0.5, status: 'ok' };
+  const send = () => ws.readyState === 1 && ws.send(JSON.stringify({ v: 1, type: 'stats', mode: 'camera', ...state }));
+  timers.push(setInterval(send, 400));
+  return { ws, msgs, welcome: msgs.find((m) => m.type === 'welcome'), set(s: Partial<typeof state>) { Object.assign(state, s); send(); } };
+}
+
+const relayTraffic = (p: Page) => {
+  const seen = { requests: [] as string[], sockets: 0 };
+  p.on('request', (r) => { if (/\/rooms(\/|$)/.test(new URL(r.url()).pathname)) seen.requests.push(r.url()); });
+  p.on('websocket', () => { seen.sockets++; });
+  return seen;
+};
+
+const specs = [
+  { name: 'Ada', cm: 130, step: 0.55, cadence: 1.9, height: 1.3 },
+  { name: 'Ben', cm: 130, step: 0.25, cadence: 2.2, height: 1.3 },
+  { name: 'Cleo', cm: 150, step: 0.8, cadence: 2.4, height: 1.5 },
+];
 
 try {
-  const host = await context.newPage();
-  watch(host, 'host');
+  // ---------- host start screen, room creation, resume ----------
+  const host = await mkpage(DESKTOP, 'host');
+  const posts: string[] = [];
+  host.on('request', (r) => { if (r.method() === 'POST' && /\/rooms$/.test(new URL(r.url()).pathname)) posts.push(r.url()); });
   await host.goto(url + '/');
-  await host.waitForFunction(() => /^[A-Z2-9]{5}$/.test(document.getElementById('code')!.textContent!), null, { timeout: 15000 });
-  const code = (await host.textContent('#code'))!;
-  await host.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+  await host.waitForSelector('#start-class', { state: 'visible', timeout: 15000 });
+  await host.waitForTimeout(1500);
+  let code = '';
 
-  const specs = [
-    { name: 'Ada', cm: 130, step: 0.55, cadence: 1.9, height: 1.3 },
-    { name: 'Ben', cm: 130, step: 0.25, cadence: 2.2, height: 1.3 },
-    { name: 'Cleo', cm: 150, step: 0.8, cadence: 2.4, height: 1.5 },
-  ];
-  const players: Page[] = [];
-  const join = async (name: string, cm: number, extra = '&nocam=1') => {
-    const p = await context.newPage();
-    watch(p, name);
-    await p.setViewportSize({ width: 390, height: 844 });
-    await p.goto(`${url}/join.html?code=${code}&test=1${extra}`);
-    await p.fill('#name', name);
-    await p.fill('#cm', String(cm));
-    await p.click('#go');
-    await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
-    return p;
-  };
+  await step('the start screen creates no room until a button is clicked', async () => {
+    assert.equal(posts.length, 0, 'no POST /rooms on load');
+    assert.equal(await host.isVisible('#start-team'), true);
+    assert.equal(CODE.test((await host.textContent('#code'))!), false);
+    assert.equal(await host.isVisible('#qr'), false);
+    await shot(host, { path: `${SHOTS}/host-start-1280x800.png` });
+  });
 
-  await step('the host shows a room code and a QR code', async () => {
+  await step('one click creates the room and shows the QR and code', async () => {
+    await host.click('#start-class');
+    await host.waitForFunction((re) => new RegExp(re).test(document.getElementById('code')!.textContent!), CODE.source, { timeout: 15000 });
+    await host.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    code = (await host.textContent('#code'))!;
+    assert.equal(posts.length, 1);
+    assert.equal(await host.isVisible('#qr'), true);
     const drawn = await host.evaluate(() => { const c = document.getElementById('qr') as HTMLCanvasElement; return c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 0 && v < 60); });
-    assert.ok(drawn);
+    assert.ok(drawn, 'QR canvas has dark modules');
+    assert.ok((await host.textContent('#join-url'))!.includes(code), 'join link carries the code');
+    assert.match((await host.getAttribute('#join-here', 'href'))!, new RegExp(`join\\.html\\?code=${code}$`));
+    assert.match((await host.textContent('#waiting-title'))!, /Waiting for people/);
+    await shot(host, { path: `${SHOTS}/host-lobby-1280x800.png` });
   });
 
-  for (const s of specs) players.push(await join(s.name, s.cm));
-
-  await step('three players join by room code and appear as cards', async () => {
-    await host.waitForFunction(() => document.querySelectorAll('.card').length === 3, null, { timeout: 10000 });
-    const names = await host.$$eval('.card .who span', (els) => els.map((e) => e.textContent));
-    assert.deepEqual(names, ['Ada', 'Ben', 'Cleo']);
+  await step('reloading the host resumes the same room without creating another', async () => {
+    await host.reload();
+    await host.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    assert.equal(await host.textContent('#code'), code);
+    assert.equal(posts.length, 1, 'still one POST /rooms');
+    assert.equal(await host.isVisible('#start-class'), false);
   });
 
-  specs.forEach(() => {});
+  const players: Page[] = [];
+  for (const s of specs) players.push(await join(code, { name: s.name, cm: s.cm }));
+
+  await step('three players join by room code and show in the lobby and the leaderboard', async () => {
+    await host.waitForFunction(() => document.querySelectorAll('#waiting-list .person').length === 3, null, { timeout: 10000 });
+    assert.match((await host.textContent('#waiting-title'))!, /3 people have joined/);
+    assert.equal(await host.isVisible('#lobby-go'), true);
+    assert.deepEqual(await host.$$eval('#waiting-list .person b', (els) => els.map((e) => e.textContent)), ['Ada', 'Ben', 'Cleo']);
+    assert.deepEqual(await host.$$eval('.lrow .name', (els) => els.map((e) => e.textContent)), ['Ada', 'Ben', 'Cleo']);
+    await shot(host, { path: `${SHOTS}/host-lobby-3-1280x800.png` });
+  });
+
   for (let i = 0; i < 3; i++) {
     const s = specs[i];
-    await players[i].evaluate((frames) => (window as any).__kmwalk.feed(frames), walk({ seconds: i === 2 ? 3.5 : 4.5, step: s.step, cadence: s.cadence, height: s.height, noiseMetres: 0.008, seed: 11 + i }) as any);
+    await feed(players[i], walk({ seconds: i === 2 ? 3.5 : 4.5, step: s.step, cadence: s.cadence, height: s.height, noiseMetres: 0.008, seed: 11 + i }));
   }
 
-  await step('each card shows step length, speed, steps and distance', async () => {
-    await host.waitForFunction(() => [...document.querySelectorAll('.card [data-k=steps]')].every((e) => Number(e.textContent) >= 5), null, { timeout: 10000 });
+  await step('the lobby turns into the live board once someone walks, with steps, distance and speed per player', async () => {
+    await host.waitForFunction(() => [...document.querySelectorAll('.lrow [data-k=steps]')].every((e) => Number(e.textContent) >= 5), null, { timeout: 10000 });
     await host.waitForTimeout(600);
-    const cards = await host.$$eval('.card', (els) => els.map((e) => ({ step: e.querySelector('[data-k=step]')!.textContent, speed: e.querySelector('.v')!.textContent, steps: e.querySelector('[data-k=steps]')!.textContent, dist: e.querySelector('[data-k=dist]')!.textContent, pace: e.querySelector('.pace')!.textContent })));
-    cards.forEach((c, i) => {
-      near(num(c.step), specs[i].step);
-      near(num(c.speed), specs[i].step * specs[i].cadence, 0.12);
-      assert.ok(num(c.steps) >= 5, JSON.stringify(c));
-      assert.ok(num(c.dist) >= 2, JSON.stringify(c));
-      assert.match(c.pace!, /At this pace 1 km takes/);
-    });
-    near(num(cards[0].pace!.replace(/.*takes/, '')), 1000 / (0.55 * 1.9) / 60, 0.15);
+    assert.equal(await host.isVisible('#total-num'), true);
+    assert.equal(await host.isVisible('#waiting-list'), false);
+    const rows = await host.$$eval('.lrow', (els) => els.map((e) => ({ name: e.querySelector('.name')!.textContent!, steps: e.querySelector('[data-k=steps]')!.textContent!, dist: e.querySelector('[data-k=dist]')!.textContent!, speed: e.querySelector('[data-k=speed]')!.textContent!, rank: e.querySelector('.rank')!.textContent! })));
+    assert.equal(rows.length, 3);
+    for (const r of rows) {
+      const s = specs.find((x) => x.name === r.name)!;
+      near(num(r.speed), s.step * s.cadence, 0.12);
+      assert.ok(num(r.steps) >= 5, JSON.stringify(r));
+      assert.ok(metres(r.dist) >= 2, JSON.stringify(r));
+    }
+    assert.deepEqual(rows.map((r) => r.rank), ['1', '2', '3']);
+    const d = rows.map((r) => metres(r.dist));
+    assert.ok(d[0] >= d[1] && d[1] >= d[2], `ranked by distance: ${d}`);
+    await shot(host, { path: `${SHOTS}/host-live-3-1280x800.png` });
+  });
+
+  await step('each player phone shows step length, speed and the 1 km pace', async () => {
+    for (let i = 0; i < 3; i++) {
+      const s = specs[i];
+      const t = await players[i].evaluate(() => ({ step: document.getElementById('t-step')!.textContent, speed: document.getElementById('t-speed')!.textContent, pace: document.getElementById('pace')!.textContent }));
+      near(num(t.step), s.step);
+      near(num(t.speed), s.step * s.cadence, 0.12);
+      assert.match(t.pace!, /At this pace 1 km takes/);
+    }
+    const pace = await players[0].textContent('#pace');
+    near(num(pace!.replace(/.*takes/, '')), 1000 / (0.55 * 1.9) / 60, 0.15);
   });
 
   await step('the fastest badge sits on the fastest walker only', async () => {
-    const badges = await host.$$eval('.card.fastest .who span', (els) => els.map((e) => e.textContent));
-    assert.deepEqual(badges, ['Cleo']);
-    assert.equal(await host.locator('.card.fastest .badge').textContent(), 'Fastest right now');
-    assert.equal(await host.locator('.card .badge:not([hidden])').count(), 1);
+    assert.deepEqual(await host.$$eval('.lrow.fastest .name', (els) => els.map((e) => e.textContent)), ['Cleo']);
+    assert.match((await host.locator('.lrow.fastest .badge').textContent())!, /Fastest/);
+    assert.equal(await host.locator('.lrow .badge:not([hidden])').count(), 1);
+    assert.equal(await host.locator('.lrow.fastest .badge').isVisible(), true);
   });
 
   await step('the class total bar adds everyone up and compares to familiar things', async () => {
-    const dists = await host.$$eval('.card [data-k=dist]', (els) => els.map((e) => Number(e.textContent!.replace(/[^0-9.]/g, ''))));
+    const dists = await host.$$eval('.lrow [data-k=dist]', (els) => els.map((e) => Number(e.textContent!.replace(/[^0-9.]/g, ''))));
     const total = num(await host.textContent('#total-num'));
     assert.ok(Math.abs(total - dists.reduce((a, b) => a + b, 0)) <= 2, `${total} vs ${dists}`);
     const width = await host.$eval('#fill', (e) => (e as HTMLElement).style.width);
@@ -127,165 +240,441 @@ try {
     await host.click('button[data-mode=team]');
     assert.equal(await host.textContent('#total-label'), 'Team total');
     assert.match((await host.textContent('#total-num'))!, /of 5 km/);
+    assert.equal(await host.isVisible('#goal-km'), true);
+    await host.fill('#goal-km', '2');
+    assert.match((await host.textContent('#total-num'))!, /of 2 km/);
+    await host.fill('#goal-km', '5');
     await host.click('button[data-mode=class]');
     assert.equal(await host.textContent('#total-label'), 'Class total');
   });
 
-  await host.screenshot({ path: `${SHOTS}/host-1280x720.png` });
+  await step('a real class report lists the players and has no sample weeks', async () => {
+    await host.click('#report-open');
+    assert.equal(await host.isVisible('#report'), true);
+    assert.equal(await host.locator('#report-table tr').count(), 4);
+    assert.equal(await host.isVisible('#report-weeks'), false);
+    await host.click('#report-close');
+    assert.equal(await host.isVisible('#report'), false);
+  });
+
   await players[0].screenshot({ path: `${SHOTS}/player-390x844.png` });
 
   await step('a player leaving is handled and their distance still counts', async () => {
     const before = num(await host.textContent('#total-num'));
     await players[1].close();
-    await host.waitForFunction(() => document.querySelectorAll('.card.gone').length === 1, null, { timeout: 10000 });
-    assert.equal(await host.locator('.card.gone .who span').textContent(), 'Ben');
-    assert.equal(await host.locator('.card.gone .badge').textContent(), 'Left');
-    assert.equal(await host.locator('.card').count(), 3);
+    await host.waitForFunction(() => document.querySelectorAll('.lrow.gone').length === 1, null, { timeout: 10000 });
+    assert.equal(await host.locator('.lrow.gone .name').textContent(), 'Ben');
+    assert.equal(await host.locator('.lrow.gone .hint').textContent(), 'Offline');
+    assert.equal(await host.locator('.lrow').count(), 3);
     near(num(await host.textContent('#total-num')), before, 0.02);
-    assert.deepEqual(await host.$$eval('.card.fastest .who span', (els) => els.map((e) => e.textContent)), ['Cleo']);
+    assert.deepEqual(await host.$$eval('.lrow.fastest .name', (els) => els.map((e) => e.textContent)), ['Cleo']);
   });
 
-  await step('a partial body gives a prompt on the player and no new numbers', async () => {
+  await step('a partial body gives a prompt and adds no numbers', async () => {
     const before = await players[0].evaluate(() => (window as any).__kmwalk.reading.steps);
-    await players[0].evaluate((frames) => (window as any).__kmwalk.feed(frames), cutOff(walk({ seconds: 1, step: 0.5, cadence: 1.8, t0: 20000 })) as any);
-    assert.match((await players[0].textContent('#banner'))!, /further back/);
+    await feed(players[0], cutOff(walk({ seconds: 1, step: 0.5, cadence: 1.8, t0: 20000 })));
+    assert.match((await players[0].textContent('#hint'))!, /further back/);
+    assert.equal(await players[0].isVisible('#hint'), true);
     assert.equal(await players[0].evaluate(() => (window as any).__kmwalk.reading.steps), before);
-    await host.waitForFunction(() => /further back/.test(document.querySelector('.card .pace')!.textContent!), null, { timeout: 5000 });
+    await host.waitForFunction(() => [...document.querySelectorAll('.lrow')].some((r) => r.querySelector('.name')!.textContent === 'Ada' && /Step back/.test(r.querySelector('.hint')!.textContent!)), null, { timeout: 5000 });
   });
 
-  await step('start again clears the numbers on the host and the players', async () => {
+  await step('start again asks first, keeps numbers on No, and clears host and players on Yes', async () => {
     await host.click('#reset');
+    assert.equal(await host.isVisible('#confirm'), true);
+    await host.click('#confirm-no');
+    assert.equal(await host.isVisible('#confirm'), false);
+    assert.ok(num(await host.textContent('#total-num')) > 0);
+    await host.click('#reset');
+    await host.click('#confirm-yes');
     await players[2].waitForFunction(() => (window as any).__kmwalk.reading.steps === 0, null, { timeout: 5000 });
     assert.equal(num(await host.textContent('#total-num')), 0);
+    assert.ok((await host.$$eval('.lrow [data-k=steps]', (els) => els.map((e) => e.textContent))).every((t) => t === '0'));
+  });
+
+  await step('someone joining after Start again appears with zero and the others stay', async () => {
+    const late = await join(code, { name: 'Late Lou' });
+    await host.waitForFunction(() => document.querySelectorAll('.lrow').length === 4, null, { timeout: 8000 });
+    await host.waitForFunction(() => /Late Lou joined/.test(document.getElementById('toast')!.textContent!), null, { timeout: 5000 });
+    const row = await host.$$eval('.lrow', (els) => els.find((e) => e.querySelector('.name')!.textContent === 'Late Lou')!.querySelector('[data-k=steps]')!.textContent);
+    assert.equal(row, '0');
+    await late.close();
   });
 
   await step('the test hook is absent without the test flag', async () => {
-    const p = await context.newPage();
+    const p = await mkpage(PHONE, 'plain');
     await p.goto(`${url}/join.html?code=${code}`);
     assert.equal(await p.evaluate(() => typeof (window as any).__kmwalk), 'undefined');
     await p.close();
   });
 
   let delegate = '';
-  await step('the real camera path loads the model and runs on the fake camera', async () => {
-    const p = await join('Dot', 130, '');
+  await step('the real camera path loads the model and runs on the fake camera (phone)', async () => {
+    const p = await join(code, { name: 'Dot', extra: '' });
     await p.waitForFunction(() => (window as any).__kmwalk.info.frames > 3, null, { timeout: 120000 });
     const info = await p.evaluate(() => (window as any).__kmwalk.info);
     delegate = info.delegate;
     assert.ok(['GPU', 'CPU'].includes(info.delegate), JSON.stringify(info));
-    assert.ok(info.frames > 3);
     assert.notEqual(info.status, 'ok');
     assert.ok(await p.evaluate(() => (document.getElementById('video') as HTMLVideoElement).videoWidth > 0));
+    assert.equal(await p.getAttribute('#play', 'data-stage'), 'framing');
+    assert.equal(await noHScroll(p), true);
     await p.close();
   });
   results.push(`     (model ran on the ${delegate} delegate)`);
 
+  await step('desktop join with a webcam reaches the framing step with video playing', async () => {
+    const p = await join(code, { name: 'Desk Dee', vp: DESKTOP, extra: '' });
+    await p.waitForFunction(() => (window as any).__kmwalk.info.frames > 3, null, { timeout: 120000 });
+    assert.equal(await p.getAttribute('#play', 'data-stage'), 'framing');
+    const v = await p.evaluate(() => { const e = document.getElementById('video') as HTMLVideoElement; return { w: e.videoWidth, paused: e.paused, t: e.currentTime }; });
+    assert.ok(v.w > 0 && !v.paused && v.t > 0, JSON.stringify(v));
+    assert.equal(await p.isVisible('#video'), true);
+    assert.equal(await p.isVisible('#frame-msg'), true);
+    assert.equal(await noHScroll(p), true);
+    assert.equal(await noVScroll(p), true, 'framing fits one desktop screen');
+    await shot(p, { path: `${SHOTS}/player-desktop-webcam-1280x800.png` });
+    await p.close();
+  });
 
-  const relayTraffic = (p: Page) => {
-    const seen = { requests: [] as string[], sockets: 0 };
-    p.on('request', (r) => { if (/\/rooms(\/|$)/.test(new URL(r.url()).pathname)) seen.requests.push(r.url()); });
-    p.on('websocket', () => { seen.sockets++; });
-    return seen;
-  };
+  // ---------- player flow: name, framing guide, live ----------
+  await step('player steps fit a phone with no sideways scroll, and a fun name is suggested', async () => {
+    const p = await mkpage(PHONE, 'steps');
+    await p.goto(`${url}/join.html?test=1&nocam=1`);
+    assert.equal(await p.isVisible('#code-in'), true);
+    assert.equal(await noHScroll(p), true);
+    await p.fill('#code-in', code);
+    await p.keyboard.press('Enter');
+    await p.waitForSelector('#name', { state: 'visible', timeout: 8000 });
+    assert.match((await p.getAttribute('#name', 'placeholder'))!, /^[A-Z][a-z]+ [A-Z][a-z]+$/);
+    assert.equal(await noHScroll(p), true);
+    await shot(p, { path: `${SHOTS}/player-name-390x844.png` });
+    await p.click('#name-next');
+    assert.equal(await p.isVisible('.opt[data-mode=camera]'), true);
+    assert.equal(await p.isVisible('.opt[data-mode=motion]'), true);
+    assert.equal(await noHScroll(p), true);
+    await shot(p, { path: `${SHOTS}/player-mode-390x844.png` });
+    await p.close();
+  });
+
+  await step('joining without typing a name uses the shown suggestion, and a typed name wins', async () => {
+    const p = await mkpage(PHONE, 'fun');
+    await p.goto(`${url}/join.html?code=${code}&test=1&nocam=1`);
+    const suggestion = (await p.getAttribute('#name', 'placeholder'))!;
+    assert.ok(suggestion.length > 3);
+    await p.click('#name-next');
+    await p.click('#go');
+    await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
+    assert.equal(await p.textContent('.who-text small'), 'You');
+    assert.equal(await p.textContent('#who'), suggestion);
+    await host.waitForFunction((n) => [...document.querySelectorAll('.lrow .name')].some((e) => e.textContent === n), suggestion, { timeout: 8000 });
+    await p.close();
+
+    const q = await mkpage(PHONE, 'fun2');
+    await q.goto(`${url}/join.html?code=${code}&test=1&nocam=1`);
+    await q.click('#fun-name');
+    const picked = await q.inputValue('#name');
+    assert.ok(picked.length > 3);
+    await q.click('#name-next');
+    await q.click('#go');
+    await q.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
+    assert.equal(await q.textContent('#who'), picked);
+    await q.close();
+
+    const r = await join(code, { name: 'Tara T' });
+    assert.equal(await r.textContent('.who-text small'), 'You');
+    assert.equal(await r.textContent('#who'), 'Tara T');
+    assert.equal(await r.textContent('#avatar'), 'TT');
+    await host.waitForFunction(() => [...document.querySelectorAll('.lrow .name')].some((e) => e.textContent === 'Tara T'), null, { timeout: 8000 });
+    await r.close();
+  });
+
+  await step('the framing guide stays amber for a cut-off body, then turns green and counts accurately', async () => {
+    const h = await startHost(DESKTOP, 'class', 'framing host');
+    const p = await join(h.code, { name: 'Framer', cm: 130 });
+    assert.equal(await p.getAttribute('#play', 'data-stage'), 'framing');
+    await feed(p, cutOff(walk({ seconds: 1.5, step: 0.55, cadence: 1.9, pxPerM: 150, x0: 20 })));
+    assert.equal(await p.getAttribute('#play', 'data-stage'), 'framing');
+    assert.equal(await p.getAttribute('#frame-panel', 'data-state'), 'warn');
+    assert.equal(await p.locator('#chk-head.ok').count(), 1);
+    assert.equal(await p.locator('#chk-hips.ok').count(), 1);
+    assert.equal(await p.locator('#chk-feet.ok').count(), 0, 'feet stay unchecked');
+    assert.match((await p.textContent('#frame-msg'))!, /feet/);
+    const info = await p.evaluate(() => (window as any).__kmwalk.info);
+    assert.equal(info.framed, false);
+    assert.equal(await p.evaluate(() => (window as any).__kmwalk.reading.steps), 0);
+    await h.page.waitForFunction(() => /Step back/.test(document.querySelector('.lrow .hint')?.textContent ?? ''), null, { timeout: 6000 });
+    assert.equal(await h.page.locator('.lrow [data-k=steps]').textContent(), '0');
+    await shot(p, { path: `${SHOTS}/player-framing-amber-390x844.png` });
+
+    const seconds = 10, st = 0.55, cad = 1.9;
+    const full = walk({ seconds, step: st, cadence: cad, pxPerM: 150, x0: 20, noiseMetres: 0.008, seed: 11, t0: 5000 });
+    await feed(p, full.slice(0, 12));
+    assert.equal(await p.getAttribute('#frame-panel', 'data-state'), 'good');
+    assert.equal(await p.locator('#chk-feet.ok').count(), 1);
+    assert.equal(await p.getAttribute('#play', 'data-stage'), 'framing', 'still holding');
+    await shot(p, { path: `${SHOTS}/player-framing-green-390x844.png` });
+    await feed(p, full.slice(12));
+    assert.equal(await p.getAttribute('#play', 'data-stage'), 'live');
+    const r = await p.evaluate(() => ({ ...(window as any).__kmwalk.reading }));
+    near(r.steps, seconds * cad, 0.1);
+    near(r.distance, seconds * cad * st, 0.12);
+    near(r.step, st, 0.1);
+    await p.waitForFunction(() => Number(document.getElementById('t-steps')!.textContent) >= 10, null, { timeout: 3000 });
+    await h.page.waitForFunction((n) => Number(document.querySelector('.lrow [data-k=steps]')!.textContent) >= n, Math.floor(seconds * cad * 0.9), { timeout: 6000 });
+    await p.waitForTimeout(500);
+    await shot(p, { path: `${SHOTS}/player-live-390x844.png` });
+    await p.setViewportSize(DESKTOP);
+    await p.waitForTimeout(400);
+    assert.equal(await noHScroll(p), true);
+    await shot(p, { path: `${SHOTS}/player-live-1280x800.png` });
+    await p.setViewportSize(PHONE);
+    assert.equal(await noHScroll(p), true);
+    await feed(p, cutOff(walk({ seconds: 1, step: 0.5, cadence: 1.8, w: 640, h: 480, t0: 30000 })));
+    assert.equal(await p.getAttribute('#play', 'data-stage'), 'live');
+    assert.equal(await p.isVisible('#hint'), true);
+    await p.close();
+    await h.page.close();
+  });
+
+  await step('motion mode can be chosen and reaches live with counted steps', async () => {
+    const h = await startHost(DESKTOP, 'class', 'motion host');
+    const p = await join(h.code, { name: 'Mo', mode: 'motion', extra: '&nocam=1', init: MOTION_STUB });
+    assert.equal(await p.getAttribute('#play', 'data-stage'), 'live');
+    assert.equal(await p.isVisible('#cam-col'), false, 'no camera panel in motion mode');
+    assert.equal(await p.isVisible('#motion-note'), true);
+    await p.evaluate(() => (window as any).__shake(1.9, 6));
+    await p.waitForFunction(() => Number(document.getElementById('t-steps')!.textContent) >= 5, null, { timeout: 5000 });
+    await h.page.waitForFunction(() => Number(document.querySelector('.lrow [data-k=steps]')!.textContent) >= 5, null, { timeout: 6000 });
+    assert.equal(await noHScroll(p), true);
+    await shot(p, { path: `${SHOTS}/player-motion-390x844.png` });
+    await p.close();
+    await h.page.close();
+  });
+
+  // ---------- teams ----------
+  await step('teams merge case-insensitively, count members and sum distances; no team is not a team', async () => {
+    const h = await startHost(DESKTOP, 'team', 'team host');
+    assert.equal(await h.page.isVisible('#teams'), false, 'hidden before anyone has a team');
+    const walkOf = (seed: number, sec = 4) => walk({ seconds: sec, step: 0.5, cadence: 2, noiseMetres: 0.008, seed });
+    const a = await join(h.code, { name: 'Priya', team: 'Manila' });
+    const b = await join(h.code, { name: 'Ana', team: 'manila ' });
+    const c = await join(h.code, { name: 'Ben', team: 'Cebu' });
+    const d = await join(h.code, { name: 'Solo' });
+    assert.equal(await a.isVisible('#team-chip'), true);
+    assert.equal(await a.textContent('#team-chip'), 'Manila');
+    assert.equal(await d.isVisible('#team-chip'), false);
+    await feed(a, walkOf(1, 6)); await feed(b, walkOf(2, 5)); await feed(c, walkOf(3, 4)); await feed(d, walkOf(4, 4));
+    await h.page.waitForFunction(() => [...document.querySelectorAll('.lrow [data-k=steps]')].every((e) => Number(e.textContent) >= 4), null, { timeout: 10000 });
+    await h.page.waitForTimeout(500);
+    assert.equal(await h.page.isVisible('#teams'), true);
+    assert.equal(await h.page.locator('#team-rows .trow').count(), 2);
+    const rows = await h.page.$$eval('#team-rows .trow', (els) => els.map((e) => ({ name: e.querySelector('.tname span')!.textContent!, members: e.querySelector('small')!.textContent!, dist: e.querySelector('.tdist')!.textContent! })));
+    const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
+    assert.deepEqual(Object.keys(byName).sort(), ['Cebu', 'Manila']);
+    assert.equal(byName.Manila.members, '2 people');
+    assert.equal(byName.Cebu.members, '1 person');
+    const dist = Object.fromEntries(await h.page.$$eval('.lrow', (els) => els.map((e) => [e.querySelector('.name')!.textContent!, e.querySelector('[data-k=dist]')!.textContent!])));
+    assert.ok(Math.abs(metres(byName.Manila.dist) - (metres(dist.Priya) + metres(dist.Ana))) <= 2, `${byName.Manila.dist} vs ${dist.Priya} + ${dist.Ana}`);
+    assert.ok(Math.abs(metres(byName.Cebu.dist) - metres(dist.Ben)) <= 1);
+    assert.equal(rows[0].name, 'Manila', 'ranked by distance');
+    const chips = Object.fromEntries(await h.page.$$eval('.lrow', (els) => els.map((e) => [e.querySelector('.name')!.textContent!, e.querySelector<HTMLElement>('.chip')!.hidden ? '' : e.querySelector('.chip')!.textContent!])));
+    assert.deepEqual(chips, { Priya: 'Manila', Ana: 'Manila', Ben: 'Cebu', Solo: '' });
+    assert.equal(await h.page.textContent('#total-label'), 'Team total');
+    await shot(h.page, { path: `${SHOTS}/host-teams-1280x800.png` });
+    for (const p of [a, b, c, d]) await p.close();
+    await h.page.close();
+  });
+
+  await step('the team link prefill puts the team in the field and on the host', async () => {
+    const h = await startHost(DESKTOP, 'team', 'prefill host');
+    const p = await mkpage(PHONE, 'prefill');
+    await p.goto(`${url}/join.html?code=${h.code}&test=1&nocam=1&team=Zed%20Crew`);
+    assert.equal(await p.inputValue('#team'), 'Zed Crew');
+    await p.fill('#name', 'Zoe');
+    await p.click('#name-next');
+    await p.click('#go');
+    await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
+    assert.equal(await p.textContent('#team-chip'), 'Zed Crew');
+    await h.page.waitForFunction(() => [...document.querySelectorAll('.lrow .chip')].some((e) => e.textContent === 'Zed Crew'), null, { timeout: 8000 });
+    await p.close();
+    await h.page.close();
+  });
+
+  await step('an old client with no team param works, and a host with no teams hides the teams panel', async () => {
+    const h = await startHost(DESKTOP, 'class', 'old client host');
+    const old = await rawPlayer(h.code, 'Old Otter');
+    assert.equal(old.welcome.team, null);
+    old.set({ steps: 12, dist: 6.5, speed: 1.1 });
+    await h.page.waitForFunction(() => [...document.querySelectorAll('.lrow')].some((e) => e.querySelector('.name')!.textContent === 'Old Otter' && e.querySelector('[data-k=steps]')!.textContent === '12'), null, { timeout: 8000 });
+    assert.equal(await h.page.isVisible('#teams'), false);
+    assert.equal(await h.page.locator('.lrow .chip:not([hidden])').count(), 0);
+    await h.page.close();
+  });
+
+  await step('a roster with no team field at all (older relay) does not break the host', async () => {
+    const p = await mkpage(DESKTOP, 'no team field');
+    await p.routeWebSocket(/\/stream\?role=host/, (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((m) => server.send(m));
+      server.onMessage((m) => {
+        try { const j = JSON.parse(String(m)); if (j.type === 'roster') for (const r of j.players) delete r.team; ws.send(JSON.stringify(j)); } catch { ws.send(m); }
+      });
+    });
+    await p.goto(url + '/');
+    await p.click('#start-team');
+    await p.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    const c = (await p.textContent('#code'))!;
+    const w = await join(c, { name: 'Wren', team: 'Manila' });
+    await feed(w, walk({ seconds: 3, step: 0.5, cadence: 2, seed: 5 }));
+    await p.waitForFunction(() => document.querySelectorAll('.lrow').length === 1 && Number(document.querySelector('.lrow [data-k=steps]')!.textContent) >= 3, null, { timeout: 8000 });
+    assert.equal(await p.isVisible('#teams'), false);
+    await w.close();
+    await p.close();
+  });
+
+  // ---------- ten players ----------
+  await step('ten players (real pages and raw sockets, three teams) fit the host at 1280x800 and 390x844', async () => {
+    const h = await startHost(DESKTOP, 'team', 'ten host');
+    const names = ['Priya Nair', 'Ana Cruz', 'Ben Ortiz', 'Chen Wei', 'Dev Patel', 'Eli Santos', 'Fay Reyes', 'Gita Rao', 'Hugo Lim', 'Isha Das'];
+    const teams = ['Manila', 'manila', 'Cebu', 'Cebu', 'Pune', 'Pune', 'Manila', '', 'Cebu', 'Manila'];
+    const pages: Page[] = [];
+    for (let i = 0; i < 5; i++) pages.push(await join(h.code, { name: names[i], team: teams[i] || undefined }));
+    const raws = [];
+    for (let i = 5; i < 10; i++) raws.push(await rawPlayer(h.code, names[i], teams[i] || undefined));
+    for (let i = 0; i < 5; i++) await feed(pages[i], walk({ seconds: 3 + i, step: 0.5, cadence: 2, noiseMetres: 0.008, seed: 20 + i }));
+    raws.forEach((r, i) => r.set({ steps: 100 + i * 150, dist: 60 + i * 130, speed: 0.8 + i * 0.3 }));
+    await h.page.waitForFunction(() => document.querySelectorAll('.lrow').length === 10 && [...document.querySelectorAll('.lrow [data-k=steps]')].every((e) => Number(e.textContent) > 0), null, { timeout: 12000 });
+    await h.page.waitForTimeout(800);
+    const check = async (tag: string, vp: { width: number; height: number }, fitsHeight: boolean) => {
+      await h.page.setViewportSize(vp);
+      await h.page.waitForTimeout(500);
+      assert.equal(await noHScroll(h.page), true, `${tag}: no horizontal overflow`);
+      if (fitsHeight) assert.equal(await noVScroll(h.page), true, `${tag}: no page scroll`);
+      const boxes = await h.page.$$eval('.lrow', (els) => els.map((e) => { const r = e.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, h: r.height }; }));
+      assert.equal(boxes.length, 10);
+      for (const b of boxes) {
+        assert.ok(b.right <= vp.width + 1 && b.left >= -1, `${tag}: row inside width ${JSON.stringify(b)}`);
+        if (fitsHeight) assert.ok(b.bottom <= vp.height + 1, `${tag}: row inside height ${JSON.stringify(b)}`);
+      }
+      const visible = await h.page.$$eval('.lrow', (els) => els.map((e) => (e as HTMLElement).offsetParent !== null && e.getBoundingClientRect().height > 20));
+      assert.ok(visible.every(Boolean), `${tag}: every row visible`);
+    };
+    await check('1280x800', DESKTOP, true);
+    const rows = await h.page.$$eval('.lrow', (els) => els.map((e) => ({ rank: e.querySelector('.rank')!.textContent!, dist: e.querySelector('[data-k=dist]')!.textContent! })));
+    assert.deepEqual(rows.map((r) => r.rank), Array.from({ length: 10 }, (_, i) => String(i + 1)));
+    const ds = rows.map((r) => metres(r.dist));
+    for (let i = 1; i < ds.length; i++) assert.ok(ds[i - 1] >= ds[i], `ranked by distance: ${ds}`);
+    assert.equal(await h.page.locator('#team-rows .trow').count(), 3);
+    const trows = await h.page.$$eval('#team-rows .trow', (els) => els.map((e) => ({ name: e.querySelector('.tname span')!.textContent!, members: e.querySelector('small')!.textContent! })));
+    const counts = Object.fromEntries(trows.map((t) => [t.name, t.members]));
+    assert.deepEqual(counts, { Manila: '4 people', Cebu: '3 people', Pune: '2 people' });
+    await shot(h.page, { path: `${SHOTS}/host-live-10-1280x800.png` });
+    await check('390x844', PHONE, false);
+    await shot(h.page, { path: `${SHOTS}/host-live-10-390x844.png` });
+    await shot(h.page, { path: `${SHOTS}/host-live-10-390x844-full.png`, fullPage: true });
+    await h.page.setViewportSize(DESKTOP);
+    for (const p of pages) await p.close();
+    await h.page.close();
+  });
+
+  await step('the host start screen, lobby and live view fit a phone with no sideways scroll', async () => {
+    const p = await mkpage(PHONE, 'phone host');
+    await p.goto(url + '/');
+    await p.waitForSelector('#start-class', { state: 'visible' });
+    assert.equal(await noHScroll(p), true, 'start');
+    await shot(p, { path: `${SHOTS}/host-start-390x844.png` });
+    await p.click('#start-class');
+    await p.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    const c = (await p.textContent('#code'))!;
+    assert.equal(await noHScroll(p), true, 'lobby');
+    await shot(p, { path: `${SHOTS}/host-lobby-390x844.png` });
+    const raw = await rawPlayer(c, 'Phone Pat', 'Manila');
+    raw.set({ steps: 30, dist: 15, speed: 1 });
+    await p.waitForFunction(() => document.querySelectorAll('.lrow').length === 1 && document.body.dataset.view === 'live', null, { timeout: 8000 });
+    assert.equal(await noHScroll(p), true, 'live');
+    await p.close();
+  });
+
+  // ---------- samples ----------
+  const sampleSum = (h: Page) => h.$$eval('.lrow [data-k=steps]', (els) => els.reduce((a, e) => a + Number(e.textContent), 0));
 
   await step('a sample class runs on the host, ends in a report, and exits cleanly', async () => {
-    const h = await context.newPage();
-    watch(h, 'sample host');
-    await h.setViewportSize({ width: 1280, height: 800 });
-    await h.goto(url + '/?samplespeed=10');
-    await h.waitForFunction(() => /^[A-Z2-9]{5}$/.test(document.getElementById('code')!.textContent!), null, { timeout: 15000 });
-    await h.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
-    assert.equal(await h.locator('.guide li').count(), 3);
-    assert.match((await h.textContent('#next-line'))!, /scan the code/);
-    await h.screenshot({ path: `${SHOTS}/host-first-run-1280x800.png` });
-
+    const h = await mkpage(DESKTOP, 'sample host');
     const traffic = relayTraffic(h);
     const frames: string[] = [];
     h.on('websocket', (ws) => ws.on('framesent', (f) => frames.push(String(f.payload))));
+    await h.goto(url + '/?samplespeed=10');
+    await h.waitForSelector('#sample-start', { state: 'visible' });
     await h.click('#sample-start');
     assert.equal(await h.isVisible('#sample-banner'), true);
     assert.match((await h.textContent('#sample-banner'))!, /Sample class/);
-    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
-    assert.equal(await h.isVisible('.join'), false);
-    const sum = () => h.$$eval('.card [data-k=steps]', (els) => els.reduce((a, e) => a + Number(e.textContent), 0));
-    await h.waitForFunction(() => [...document.querySelectorAll('.card [data-k=steps]')].every((e) => Number(e.textContent) > 5), null, { timeout: 8000 });
-    const a = await sum();
+    await h.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
+    assert.equal(await h.isVisible('#joinbox'), false);
+    await h.waitForFunction(() => [...document.querySelectorAll('.lrow [data-k=steps]')].every((e) => Number(e.textContent) > 5), null, { timeout: 8000 });
+    const a = await sampleSum(h);
     const w1 = await h.$eval('#fill', (e) => parseFloat((e as HTMLElement).style.width));
     await h.waitForTimeout(1200);
-    assert.ok((await sum()) > a);
+    assert.ok((await sampleSum(h)) > a);
     assert.ok((await h.$eval('#fill', (e) => parseFloat((e as HTMLElement).style.width))) > w1);
-    const paces = await h.$$eval('.card [data-k=step]', (els) => new Set(els.map((e) => e.textContent)).size);
-    assert.ok(paces >= 6, `strides should differ, got ${paces}`);
+    const speeds = await h.$$eval('.lrow [data-k=speed]', (els) => new Set(els.map((e) => e.textContent)).size);
+    assert.ok(speeds >= 4, `speeds should differ, got ${speeds}`);
     await h.waitForFunction(() => /0\.25 m/.test(document.getElementById('say')!.textContent!), null, { timeout: 8000 });
     await h.waitForFunction(() => !document.getElementById('said')!.hidden && /4000/.test(document.getElementById('said')!.textContent!), null, { timeout: 8000 });
-    await h.screenshot({ path: `${SHOTS}/host-sample-mid-1280x800.png` });
+    await shot(h, { path: `${SHOTS}/host-sample-mid-1280x800.png` });
     await h.waitForFunction(() => !document.getElementById('report')!.hidden, null, { timeout: 20000 });
-    const headline = (await h.textContent('#report-headline'))!;
-    assert.match(headline, /whole kilometre in/);
+    assert.match((await h.textContent('#report-headline'))!, /whole kilometre in/);
     assert.equal(await h.locator('#report-table tr').count(), 9);
     assert.match((await h.textContent('#report-facts'))!, /lengths of this 12 m room/);
     assert.match((await h.textContent('#say'))!, /How long would 1 km take/);
     assert.ok(num(await h.textContent('#total-num')) >= 1000);
-    await h.screenshot({ path: `${SHOTS}/host-sample-report-1280x800.png` });
-    assert.deepEqual(traffic.requests, [], 'no relay requests in sample mode');
-    assert.ok(frames.every((f) => /"type":"ping"/.test(f)), `only keep-alives may be sent: ${frames.join(' ')}`);
+    await shot(h, { path: `${SHOTS}/host-sample-report-1280x800.png` });
+    assert.deepEqual(traffic, { requests: [], sockets: 0 }, 'no relay traffic at all in sample mode');
+    assert.ok(frames.every((f) => /"type":"ping"/.test(f)));
     await h.click('#report-close');
     await h.click('#sample-exit');
     assert.equal(await h.isVisible('#sample-banner'), false);
-    assert.equal(await h.locator('.card').count(), 0);
-    assert.equal(await h.isVisible('.join'), true);
+    assert.equal(await h.locator('.lrow').count(), 0);
+    assert.equal(await h.isVisible('#start-class'), true);
     assert.equal(await h.isVisible('#sample-start'), true);
     assert.match((await h.textContent('#say'))!, /Walk five steps/);
     await h.close();
   });
 
   await step('a sample class never mixes with a real room', async () => {
-    const h = await context.newPage();
-    watch(h, 'mixed host');
-    await h.goto(url + '/?samplespeed=20');
-    await h.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
-    const roomCode = (await h.textContent('#code'))!;
-    const p = await context.newPage();
-    watch(p, 'mixed player');
-    await p.setViewportSize({ width: 390, height: 844 });
-    await p.goto(`${url}/join.html?code=${roomCode}&test=1&nocam=1`);
-    await p.fill('#name', 'Real Rae');
-    await p.click('#go');
-    await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
-    await h.waitForFunction(() => document.querySelectorAll('.card').length === 1, null, { timeout: 10000 });
-    await h.click('#sample-start');
-    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
-    assert.equal(await h.locator('.card .who span', { hasText: 'Real Rae' }).count(), 0);
-    await h.click('#sample-exit');
-    await h.waitForFunction(() => document.querySelectorAll('.card').length === 1, null, { timeout: 5000 });
-    assert.equal(await h.locator('.card .who span').textContent(), 'Real Rae');
+    const h = await startHost(DESKTOP, 'class', 'mixed host');
+    const p = await join(h.code, { name: 'Real Rae' });
+    await h.page.waitForFunction(() => document.querySelectorAll('.lrow').length === 1, null, { timeout: 10000 });
+    await h.page.click('#sample-start');
+    await h.page.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
+    assert.equal(await h.page.locator('.lrow .name', { hasText: 'Real Rae' }).count(), 0);
+    await h.page.click('#sample-exit');
+    await h.page.waitForFunction(() => document.querySelectorAll('.lrow').length === 1, null, { timeout: 5000 });
+    assert.equal(await h.page.locator('.lrow .name').textContent(), 'Real Rae');
+    assert.equal(await h.page.textContent('#conn'), 'Live');
     await p.close();
-    await h.close();
+    await h.page.close();
   });
 
   await step('the sample link runs a whole class with no relay traffic at all', async () => {
-    const h = await context.newPage();
-    watch(h, 'deep link host');
+    const h = await mkpage(DESKTOP, 'deep link host');
     const traffic = relayTraffic(h);
     await h.goto(url + '/?sample=1&samplespeed=30');
-    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
+    await h.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
     await h.waitForFunction(() => !document.getElementById('report')!.hidden, null, { timeout: 15000 });
     assert.deepEqual(traffic, { requests: [], sockets: 0 });
     await h.close();
   });
 
   await step('the sample walk feeds the real measuring code with no network', async () => {
-    const p = await context.newPage();
-    watch(p, 'sample walker');
-    await p.setViewportSize({ width: 390, height: 844 });
+    const p = await mkpage(PHONE, 'sample walker');
     const traffic = relayTraffic(p);
     await p.goto(`${url}/join.html`);
     assert.equal(await p.isVisible('#sample-walk'), true);
-    await p.fill('#cm', '130');
     await p.click('#sample-walk');
     await p.waitForFunction(() => Number(document.getElementById('t-steps')!.textContent) >= 8, null, { timeout: 20000 });
     await p.waitForFunction(() => { const c = document.getElementById('overlay') as HTMLCanvasElement; return c.width > 0 && c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 3 && v > 0); }, null, { timeout: 10000 });
-    await p.screenshot({ path: `${SHOTS}/sample-walk-390x844.png` });
+    await shot(p, { path: `${SHOTS}/sample-walk-390x844.png` });
     const read = () => p.evaluate(() => ({ steps: Number(document.getElementById('t-steps')!.textContent), step: parseFloat(document.getElementById('t-step')!.textContent!), dist: parseFloat(document.getElementById('t-dist')!.textContent!) }));
     const a = await read();
     near(a.step, 0.546, 0.15);
@@ -294,22 +683,18 @@ try {
     assert.ok(b.steps > a.steps && b.dist >= a.dist, JSON.stringify({ a, b }));
     assert.equal(await p.isVisible('#video'), false);
     assert.match((await p.textContent('#sample-tag'))!, /Sample walk/);
+    assert.equal(await noHScroll(p), true);
     assert.deepEqual(traffic, { requests: [], sockets: 0 });
     await p.close();
   });
 
   await step('sample student profile leads into the class and then the report, with no relay traffic', async () => {
-    const h = await context.newPage();
-    watch(h, 'profile host');
-    await h.setViewportSize({ width: 1280, height: 800 });
-    await h.goto(url + '/?samplespeed=30');
-    await h.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
-    await h.click('#report-open');
-    assert.equal(await h.isVisible('#report-weeks'), false, 'real reports have no three week section');
-    await h.click('#report-close');
+    const h = await mkpage(DESKTOP, 'profile host');
     const traffic = relayTraffic(h);
     const frames: string[] = [];
     h.on('websocket', (ws) => ws.on('framesent', (f) => frames.push(String(f.payload))));
+    await h.goto(url + '/?samplespeed=30');
+    await h.waitForSelector('#sample-student', { state: 'visible' });
     await h.click('#sample-student');
     assert.equal(await h.isVisible('#profile'), true);
     assert.equal(await h.textContent('#profile-name'), 'Pebble');
@@ -324,22 +709,17 @@ try {
     assert.ok(await h.locator('#profile-answers .bad').count() >= 1 && await h.locator('#profile-answers .good').count() >= 1);
     assert.match((await h.textContent('#profile-banner'))!, /Sample student/);
     assert.equal(await h.isVisible('#profile-exit'), true);
-    await h.screenshot({ path: `${SHOTS}/profile-1280x800.png` });
-    await h.setViewportSize({ width: 1280, height: 1700 });
-    await h.screenshot({ path: `${SHOTS}/profile-full-1280x1700.png` });
-    await h.setViewportSize({ width: 1280, height: 800 });
+    await shot(h, { path: `${SHOTS}/profile-1280x800.png` });
 
     await h.click('#profile-class');
     assert.equal(await h.isVisible('#profile'), false);
     assert.equal(await h.isVisible('#sample-banner'), true);
-    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
+    await h.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
     await h.waitForFunction(() => !document.getElementById('report')!.hidden, null, { timeout: 15000 });
     assert.match((await h.textContent('#report-weeks'))!, /Class over 3 weeks/);
     assert.equal(await h.locator('#report-weeks .bar-col').count(), 6);
     assert.match((await h.textContent('#weeks-text'))!, /Pebble improved most, 2 min faster per km/);
-    await h.locator('#report-weeks').scrollIntoViewIfNeeded();
-    await h.locator('#report-weeks').screenshot({ path: `${SHOTS}/class-over-3-weeks.png` });
-    await h.screenshot({ path: `${SHOTS}/class-report-sample-1280x800.png` });
+    await shot(h, { path: `${SHOTS}/class-report-sample-1280x800.png` });
     await h.click('#report-table tr[data-name="Mango"]');
     assert.equal(await h.textContent('#profile-name'), 'Mango');
     assert.equal(await h.isVisible('#profile-class'), false);
@@ -347,79 +727,218 @@ try {
     await h.click('#profile-close');
     assert.equal(await h.isVisible('#report'), true);
     assert.deepEqual(traffic.requests, [], 'no relay requests in sample mode');
-    assert.ok(frames.every((f) => /"type":"ping"/.test(f)), frames.join(' '));
+    assert.equal(traffic.sockets, 0);
+    assert.ok(frames.every((f) => /"type":"ping"/.test(f)));
     await h.click('#report-close');
     await h.click('#sample-exit');
     assert.equal(await h.isVisible('#sample-banner'), false);
     await h.close();
   });
 
-  await step('a student card opens that student\'s profile and closes again', async () => {
-    const h = await context.newPage();
-    watch(h, 'card host');
-    await h.setViewportSize({ width: 1280, height: 800 });
+  await step('a student row opens that student\'s profile and closes again', async () => {
+    const h = await mkpage(DESKTOP, 'row host');
     const traffic = relayTraffic(h);
     await h.goto(url + '/?sample=1&samplespeed=3');
-    await h.waitForFunction(() => document.querySelectorAll('.card').length === 8, null, { timeout: 5000 });
-    await h.click('.card[data-id="sample-3"]');
+    await h.waitForFunction(() => document.querySelectorAll('.lrow').length === 8, null, { timeout: 5000 });
+    await h.click('.lrow[data-id="sample-3"]');
     assert.equal(await h.textContent('#profile-name'), 'Biscuit');
     assert.match(await h.textContent('#profile-note') ?? '', /^Biscuit's pace improved by 0\.6 min per km in 3 weeks\.$/);
     assert.equal(await h.locator('#profile-milestones li.no').count(), 1);
     assert.match((await h.textContent('#profile-milestones li.no'))!, /First full kilometre.*not yet/);
     await h.click('#profile-close');
     assert.equal(await h.isVisible('#profile'), false);
-    await h.focus('.card[data-id="sample-1"]');
+    await h.focus('.lrow[data-id="sample-1"]');
     await h.keyboard.press('Enter');
     assert.equal(await h.textContent('#profile-name'), 'Pip');
     await h.click('#profile-exit');
     assert.equal(await h.isVisible('#sample-banner'), false);
-    assert.deepEqual(traffic.sockets, 0);
+    assert.equal(traffic.sockets, 0);
     await h.close();
   });
 
   await step('the profile link and the team sample employee make no relay traffic', async () => {
-    const h = await context.newPage();
-    watch(h, 'profile link host');
+    const h = await mkpage(DESKTOP, 'profile link host');
     const traffic = relayTraffic(h);
     await h.goto(url + '/?profile=1');
     assert.equal(await h.textContent('#profile-name'), 'Pebble');
     await h.close();
     assert.deepEqual(traffic, { requests: [], sockets: 0 });
 
-    const t = await context.newPage();
-    watch(t, 'team host');
-    await t.setViewportSize({ width: 1280, height: 800 });
-    await t.goto(url + '/');
-    await t.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
-    assert.equal(await t.isVisible('#sample-teammate'), false);
-    await t.click('button[data-mode=team]');
-    const seen = relayTraffic(t);
-    await t.click('#sample-teammate');
-    assert.equal(await t.textContent('#profile-name'), 'Asha');
-    assert.equal(await t.textContent('#profile-streak'), '5');
-    assert.equal(await t.locator('#profile-weeks .bar-col').count(), 6);
-    assert.match((await t.textContent('#profile-note'))!, /^Asha has walked 5 weeks in a row/);
-    assert.equal(await t.isVisible('#profile-class'), false);
-    await t.screenshot({ path: `${SHOTS}/teammate-1280x800.png` });
-    await t.click('#profile-close');
+    const t = await startHost(DESKTOP, 'team', 'team host 2');
+    assert.equal(await t.page.isVisible('#sample-teammate'), true);
+    const seen = relayTraffic(t.page);
+    await t.page.click('#sample-teammate');
+    assert.equal(await t.page.textContent('#profile-name'), 'Asha');
+    assert.equal(await t.page.textContent('#profile-streak'), '5');
+    assert.equal(await t.page.locator('#profile-weeks .bar-col').count(), 6);
+    assert.match((await t.page.textContent('#profile-note'))!, /^Asha has walked 5 weeks in a row/);
+    assert.equal(await t.page.isVisible('#profile-class'), false);
+    await shot(t.page, { path: `${SHOTS}/teammate-1280x800.png` });
+    await t.page.click('#profile-close');
     assert.deepEqual(seen.requests, []);
-    await t.close();
+    await t.page.close();
+
+    const c = await startHost(DESKTOP, 'class', 'class host 2');
+    assert.equal(await c.page.isVisible('#sample-teammate'), false, 'teammate sample is team mode only');
+    await c.page.close();
   });
 
   await step('the profile fits a phone width', async () => {
-    const h = await context.newPage();
-    watch(h, 'phone profile');
-    await h.setViewportSize({ width: 390, height: 844 });
+    const h = await mkpage(PHONE, 'phone profile');
     await h.goto(url + '/?profile=1');
     assert.equal(await h.textContent('#profile-name'), 'Pebble');
     assert.ok(await h.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1 && document.querySelector('#profile .report-card')!.scrollWidth <= document.querySelector('#profile .report-card')!.clientWidth + 1), 'no sideways scroll');
-    await h.screenshot({ path: `${SHOTS}/profile-390x844.png` });
+    await shot(h, { path: `${SHOTS}/profile-390x844.png` });
     await h.close();
   });
 
+  // ---------- edge inputs and recovery ----------
+  await step('room codes are forgiven (lowercase, spaces, dashes) and bad codes are refused kindly', async () => {
+    const h = await startHost(DESKTOP, 'class', 'code host');
+    const messy = h.code.slice(0, 2).toLowerCase() + ' - ' + h.code.slice(2).toLowerCase();
+    const p = await mkpage(PHONE, 'messy code');
+    await p.goto(`${url}/join.html?test=1&nocam=1`);
+    await p.locator('#code-in').pressSequentially(messy);
+    assert.equal(await p.inputValue('#code-in'), h.code);
+    await p.keyboard.press('Enter');
+    await p.waitForSelector('#name', { state: 'visible', timeout: 8000 });
+    assert.match((await p.textContent('#code-line'))!, new RegExp(h.code));
+    await p.close();
+
+    const q = await mkpage(PHONE, 'bad code');
+    await q.goto(`${url}/join.html?test=1&nocam=1`);
+    for (const bad of ['', 'AB', 'O0I1L']) {
+      await q.fill('#code-in', bad);
+      await q.keyboard.press('Enter');
+      assert.equal(await q.isVisible('#name'), false, `"${bad}" must not pass`);
+      assert.match((await q.textContent('#code-err'))!, /does not look right/);
+    }
+    await q.close();
+
+    const pa = await mkpage(PHONE, 'pasted code');
+    await pa.goto(`${url}/join.html?test=1&nocam=1`);
+    await pa.fill('#code-in', ' ' + h.code.slice(0, 2).toLowerCase() + ' - ' + h.code.slice(2).toLowerCase() + ' ');
+    assert.equal(await pa.inputValue('#code-in'), h.code, 'pasted messy code is normalised');
+    await pa.keyboard.press('Enter');
+    await pa.waitForSelector('#name', { state: 'visible', timeout: 8000 });
+    await pa.close();
+
+    const nf = await mkpage(PHONE, 'not found');
+    await nf.goto(`${url}/join.html?test=1&nocam=1`);
+    await nf.fill('#code-in', 'ABCDE');
+    await nf.keyboard.press('Enter');
+    await nf.waitForFunction(() => /No walk found with code ABCDE/.test(document.getElementById('code-err')!.textContent!), null, { timeout: 8000 });
+    assert.equal(await nf.isVisible('#name'), false);
+    assert.equal(await nf.isVisible('#code-in'), true, 'code field stays editable');
+    assert.equal(await nf.isVisible('#over'), false, 'not the ended screen');
+    await nf.fill('#code-in', h.code);
+    assert.equal(await nf.textContent('#code-err'), '', 'error clears on edit');
+    await nf.keyboard.press('Enter');
+    await nf.waitForSelector('#name', { state: 'visible', timeout: 8000 });
+    await nf.close();
+
+    const nl = await mkpage(PHONE, 'not found link');
+    await nl.goto(`${url}/join.html?code=ABCDE&test=1&nocam=1`);
+    await nl.waitForFunction(() => /No walk found with code ABCDE/.test(document.getElementById('code-err')!.textContent!), null, { timeout: 8000 });
+    assert.equal(await nl.isVisible('#code-in'), true);
+    assert.equal(await nl.inputValue('#code-in'), 'ABCDE');
+    assert.equal(await nl.isVisible('#over'), false);
+    await nl.close();
+
+    const u = await mkpage(PHONE, 'url code');
+    await u.goto(`${url}/join.html?code=${h.code.toLowerCase()}&test=1&nocam=1`);
+    assert.equal(await u.isVisible('#name'), true, 'lowercase code in the link skips the code step');
+    await u.close();
+    await h.page.close();
+  });
+
+  await step('long, emoji and HTML names are cut, escaped and shown safely on both screens', async () => {
+    const h = await startHost(DESKTOP, 'team', 'names host');
+    const long = 'Bartholomew Montgomery Fitzgerald';
+    const longTeam = 'The Extremely Long Team Name';
+    const a = await join(h.code, { name: long, team: longTeam });
+    const b = await join(h.code, { name: '<b>x</b>', team: '<i>t</i>' });
+    const c = await join(h.code, { name: '\u{1F98A} Fox' });
+    assert.equal((await a.textContent('#who'))!.length <= 18, true);
+    await h.page.waitForFunction(() => document.querySelectorAll('.lrow').length === 3, null, { timeout: 8000 });
+    const rows = await h.page.$$eval('.lrow', (els) => els.map((e) => ({ name: e.querySelector('.name')!.textContent!, html: e.querySelector('.name')!.innerHTML, av: e.querySelector('.av')!.textContent!, chip: e.querySelector('.chip')!.textContent! })));
+    assert.ok(rows[0].name.length <= 18 && rows[0].name.startsWith('Bartholomew'), rows[0].name);
+    assert.ok(rows[0].chip.length <= 18 && rows[0].chip.length > 0);
+    assert.ok(!/<b>/.test(rows[1].html) && !rows[1].name.includes('<'), rows[1].html);
+    assert.ok(!(await h.page.$('.lrow .name b, .lrow .chip i')), 'no injected elements');
+    assert.ok(!/[\ud800-\udfff]/.test(rows[2].av.replace(/[\ud800-\udbff][\udc00-\udfff]/g, '')), `avatar must not hold a broken emoji half: ${JSON.stringify(rows[2].av)}`);
+    assert.ok(!/[\ud800-\udfff]/.test((await c.textContent('#avatar'))!.replace(/[\ud800-\udbff][\udc00-\udfff]/g, '')), 'player avatar not a broken emoji half');
+    await shot(h.page, { path: `${SHOTS}/host-odd-names-1280x800.png` });
+    for (const p of [a, b, c]) await p.close();
+    await h.page.close();
+  });
+
+  await step('a player reload resumes the same person with the same name and team', async () => {
+    const h = await startHost(DESKTOP, 'team', 'resume host');
+    const p = await join(h.code, { name: 'Remy', team: 'Cebu' });
+    await feed(p, walk({ seconds: 3, step: 0.5, cadence: 2, seed: 9 }));
+    await h.page.waitForFunction(() => document.querySelectorAll('.lrow').length === 1, null, { timeout: 8000 });
+    await p.reload();
+    assert.equal(await p.inputValue('#name'), 'Remy');
+    assert.equal(await p.inputValue('#team'), 'Cebu');
+    await p.click('#name-next');
+    await p.click('#go');
+    await p.waitForFunction(() => (window as any).__kmwalk.info.online, null, { timeout: 15000 });
+    await h.page.waitForTimeout(800);
+    assert.equal(await h.page.locator('.lrow').count(), 1, 'same person, no duplicate row');
+    assert.equal(await p.textContent('#who'), 'Remy');
+    assert.equal(await p.textContent('#team-chip'), 'Cebu');
+    await p.close();
+    await h.page.close();
+  });
+
+  await step('a host reload mid-walk keeps the room and the players come back with their numbers', async () => {
+    const h = await startHost(DESKTOP, 'class', 'reload host');
+    const p = await join(h.code, { name: 'Rhea' });
+    await feed(p, walk({ seconds: 4, step: 0.5, cadence: 2, seed: 4 }));
+    await h.page.waitForFunction(() => Number(document.querySelector('.lrow [data-k=steps]')?.textContent) >= 4, null, { timeout: 8000 });
+    await h.page.reload();
+    await h.page.waitForFunction(() => document.getElementById('conn')!.textContent === 'Live', null, { timeout: 15000 });
+    assert.equal(await h.page.textContent('#code'), h.code);
+    await h.page.waitForFunction(() => Number(document.querySelector('.lrow [data-k=steps]')?.textContent) >= 4, null, { timeout: 8000 });
+    assert.equal(await h.page.locator('.lrow').count(), 1);
+    assert.equal(await h.page.isVisible('#total-num'), true, 'goes straight back to the live board');
+    await p.close();
+    await h.page.close();
+  });
+
+  await step('when the relay goes away the host and player say reconnecting, not a crash', async () => {
+    const second = await startServer();
+    extraProcs.push(second.proc);
+    const h = await startHost(DESKTOP, 'class', 'relay host', second.url);
+    const p = await join(h.code, { name: 'Ren', base: second.url });
+    second.proc.kill('SIGTERM');
+    await h.page.waitForFunction(() => /Reconnecting|ended/i.test(document.getElementById('conn')!.textContent!), null, { timeout: 15000 });
+    await p.waitForFunction(() => /Reconnecting/.test(document.getElementById('link-text')!.textContent!), null, { timeout: 15000 });
+    await h.page.close();
+    await p.close();
+  });
+
+  await step('an ended room shows the player an ended screen with a way back', async () => {
+    const eh = await startHost(DESKTOP, 'class', 'ended host');
+    const p = await mkpage(PHONE, 'ended', `window.WebSocket = class { constructor(){ setTimeout(()=>{ this.readyState=1; this.onopen&&this.onopen(); setTimeout(()=>{ this.readyState=3; this.onclose&&this.onclose({code:4001}); }, 300); }, 50); } send(){} close(){} };`);
+    await p.goto(`${url}/join.html?code=${eh.code}&test=1&nocam=1`);
+    await p.fill('#name', 'Ana'); await p.click('#name-next'); await p.click('#go');
+    await p.waitForFunction(() => !document.getElementById('over')!.hidden, null, { timeout: 5000 });
+    assert.equal(await p.isVisible('#again'), true);
+    assert.equal(await p.isVisible('#play'), false);
+    assert.equal(await noHScroll(p), true);
+    await p.close();
+    await eh.page.close();
+  });
+
   await step('no page errors', async () => { assert.deepEqual(errors, []); });
+  if (consoleErrors.length) results.push(`     (console errors seen: ${[...new Set(consoleErrors)].slice(0, 6).join(' | ')})`);
 } finally {
+  timers.forEach(clearInterval);
+  sockets.forEach((s) => { try { s.terminate(); } catch { /* done */ } });
   await browser.close();
+  extraProcs.forEach((p) => p.kill('SIGTERM'));
   proc.kill('SIGTERM');
 }
 console.log(results.join('\n'));
