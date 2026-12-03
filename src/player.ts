@@ -48,7 +48,7 @@ app.innerHTML = `
 
   <form class="card step" id="s-code" autocomplete="off" novalidate hidden>
     <p class="eyebrow step-eyebrow"></p>
-    <h1 class="display">Join the <em>walk</em></h1>
+    <h1 class="display" tabindex="-1">Join the <em>walk</em></h1>
     <p class="sub">Find the code on the shared screen. It has 5 letters or numbers.</p>
     <label class="sr" for="code-in">Room code</label>
     <input id="code-in" class="code-input" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" inputmode="text" placeholder="ABCDE">
@@ -58,7 +58,7 @@ app.innerHTML = `
 
   <form class="card step" id="s-name" autocomplete="off" novalidate hidden>
     <p class="eyebrow step-eyebrow"></p>
-    <h1 class="display">Who's <em>walking</em>?</h1>
+    <h1 class="display" tabindex="-1">Who's <em>walking</em>?</h1>
     <p class="sub">Your name shows on the big screen.</p>
     <label for="name"><span>Your name</span></label>
     <div class="inline"><input id="name" maxlength="18" autocomplete="off" autocapitalize="words" spellcheck="false"><button class="ghost" id="fun-name" type="button">Use a fun name</button></div>
@@ -66,12 +66,14 @@ app.innerHTML = `
     <div class="inline"><input id="team" maxlength="18" autocomplete="off" autocapitalize="words" spellcheck="false" placeholder="No team"><button class="ghost" id="team-clear" type="button" hidden>Clear</button></div>
     <p class="help">Walk for a team? Type its name. Same name = same team.</p>
     <button class="primary big" id="name-next" type="submit">Continue</button>
+    <button class="link" id="change-code" type="button" hidden>Change code</button>
   </form>
 
   <form class="card step" id="s-mode" autocomplete="off" novalidate hidden>
     <p class="eyebrow step-eyebrow"></p>
-    <h1 class="display">How should we <em>count</em>?</h1>
+    <h1 class="display" tabindex="-1">How should we <em>count</em>?</h1>
     <p class="sub">Pick how your steps are measured.</p>
+    <p class="rejoin" id="rejoin" hidden>Tap Start to rejoin.</p>
     <input type="hidden" id="mode" value="camera">
     <div class="opts" role="radiogroup" aria-label="How to count your steps">
       <button class="opt" type="button" role="radio" data-mode="camera" aria-checked="true"><span class="ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2l1.2-2h6.6l1.2 2h2A1.5 1.5 0 0 1 20 8.5v9A1.5 1.5 0 0 1 18.5 19h-13A1.5 1.5 0 0 1 4 17.5z"/><circle cx="12" cy="13" r="3.4"/></svg></span><b>Camera</b><span>Prop your phone or laptop 2 to 4 m away and walk across the view.</span></button>
@@ -89,11 +91,13 @@ app.innerHTML = `
   <p class="sample" id="sample-row" hidden><button class="link" id="sample-walk" type="button">Try a sample walk</button></p>
 
   <section class="play" id="play" data-stage="framing" hidden>
+    <h1 class="sr" id="play-title" tabindex="-1">Your walk</h1>
     <div class="who">
       <span class="avatar" id="avatar" aria-hidden="true">?</span>
       <div class="who-text"><small>You</small><b id="who">Joining...</b></div>
       <span class="chip" id="team-chip" hidden></span>
       <span class="pill" id="link"><i></i><span id="link-text">Connecting</span></span>
+      <button class="ghost leave" id="leave" type="button">Leave</button>
     </div>
     <div class="grid">
       <div class="cam-col" id="cam-col">
@@ -105,7 +109,7 @@ app.innerHTML = `
           <div class="allin" id="allin" hidden>You're all in. Start walking!</div>
           <p class="off" id="off" hidden></p>
         </div>
-        <div class="sample-tag" id="sample-tag" hidden>Sample walk: a made-up walker stands in for the camera. Nothing is sent.</div>
+        <div class="sample-tag" id="sample-tag" hidden><span>Sample walk: a made-up walker stands in for the camera. Nothing is sent.</span><button id="sample-stop" type="button" hidden>Stop sample</button></div>
       </div>
       <div class="panel-col">
         <div class="card frame-panel" id="frame-panel">
@@ -117,7 +121,7 @@ app.innerHTML = `
           <p class="help">Prop the device 2 to 4 m away, with a clear floor. Walk across the view when it turns green.</p>
         </div>
         <div class="card err-panel" id="err-panel" role="alert">
-          <h2 class="display" id="err-title"></h2><p id="err-text"></p>
+          <h2 class="display" id="err-title" tabindex="-1"></h2><p id="err-text"></p>
           <div class="actions" id="err-actions"></div>
         </div>
         <div class="live-panel" id="live-panel">
@@ -132,7 +136,7 @@ app.innerHTML = `
           <div class="pace" id="pace"></div>
           <p class="note" id="motion-note" hidden>Keep the phone with you. Carry it in your hand or pocket and walk.</p>
           <div class="teach" id="teach" hidden></div>
-          <div class="actions"><button id="flip" type="button">Switch camera</button><button id="sample-stop" type="button" hidden>Stop sample</button></div>
+          <div class="actions"><button id="flip" type="button">Switch camera</button></div>
         </div>
       </div>
     </div>
@@ -140,12 +144,13 @@ app.innerHTML = `
 
   <section class="card over" id="over" hidden>
     <p class="eyebrow">All done</p>
-    <h1 class="display">The walk has <em>ended</em></h1>
+    <h1 class="display" id="over-title" tabindex="-1">The walk has <em>ended</em></h1>
     <p class="sub" id="over-sum">Thanks for walking.</p>
     <p class="sub">Scan the shared screen to join the next one.</p>
     <button class="primary big" id="again" type="button">Join another walk</button>
   </section>
-</main>`;
+</main>
+<div class="dlg" id="leave-dialog" hidden><div class="card" role="dialog" aria-modal="true" aria-labelledby="leave-title" aria-describedby="leave-text"><h2 class="display" id="leave-title">Leave the walk?</h2><p class="sub" id="leave-text">Your steps stop counting. You can rejoin from the start.</p><div class="actions"><button class="primary" id="leave-no" type="button">Keep walking</button><button id="leave-yes" type="button">Leave</button></div></div></div>`;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const input = (id: string) => $<HTMLInputElement>(id);
 
@@ -158,6 +163,23 @@ let sampling = false, sampleTimer = 0, gate = new FramingGate(), framed = false,
 let myName = '', myTeam = '', suggestion = funName(), celebration = '', celebrationUntil = 0, celebrationTimer = 0;
 const reached = new Set<string>();
 let lastLine = 'Getting ready...';
+let active: null | 'walk' | 'sample' = null, session = 0, sendTimer = 0, joined = false, quiet = false, confirmOpen = false, pendingRejoin = false, lastFocus: HTMLElement | null = null;
+
+interface Nav { km: string; d: number; sample?: boolean; from?: string; dup?: boolean }
+const hs = (): Nav | null => (history.state && typeof history.state.km === 'string' ? (history.state as Nav) : null);
+let cur: Nav = hs() ?? { km: '', d: 0 };
+const navUrl = (km: string) => `${location.pathname}${location.search}#${km}`;
+function pushNav(km: string, extra: Partial<Nav> = {}) {
+  const n: Nav = { km, d: (hs()?.d ?? 0) + 1, ...extra };
+  try { history.pushState(n, '', navUrl(km)); } catch { /* optional */ }
+  cur = n;
+}
+function replaceNav(km: string, extra: Partial<Nav> = {}) {
+  const n: Nav = { km, d: hs()?.d ?? 0, ...extra };
+  try { history.replaceState(n, '', navUrl(km)); } catch { /* optional */ }
+  cur = n;
+}
+const focusHeading = (el: HTMLElement | null) => { el?.setAttribute('tabindex', '-1'); el?.focus({ preventScroll: true }); };
 
 let STEPS: readonly string[] = CODE_RE.test(code) ? ['name', 'mode'] : ['code', 'name', 'mode'];
 const relayOrigin = (import.meta.env.VITE_RELAY_ORIGIN as string | undefined) || location.origin;
@@ -168,12 +190,17 @@ async function roomMissing(c: string) {
   } catch { return false; }
 }
 const notFound = (c: string) => `No walk found with code ${c}. Check the shared screen.`;
+const ALL_STEPS = ['code', 'name', 'mode'] as const;
 let at = 0;
-function goStep(i: number) {
+function renderStep(i: number, focus = true) {
   at = Math.max(0, Math.min(STEPS.length - 1, i));
   const id = STEPS[at];
+  $('play').hidden = true; $('over').hidden = true; $('bar').hidden = false;
+  $('shell').classList.remove('wide');
+  $('rejoin').hidden = !(pendingRejoin && id === 'mode');
   for (const s of ['code', 'name', 'mode']) $('s-' + s).hidden = s !== id;
   $('back').hidden = at === 0;
+  $('change-code').hidden = !(id === 'name' && at === 0);
   $('sample-row').hidden = id === 'mode';
   $('dots').innerHTML = STEPS.map((_, n) => `<i class="${n < at ? 'done' : n === at ? 'now' : ''}"></i>`).join('');
   $('prog-text').textContent = `Step ${at + 1} of ${STEPS.length}`;
@@ -181,7 +208,21 @@ function goStep(i: number) {
   $('prog').setAttribute('aria-label', `Step ${at + 1} of ${STEPS.length}`);
   $('code-line').hidden = !CODE_RE.test(code) || id === 'code';
   $('code-line').textContent = `Room ${code}`;
-  $(`s-${id}`).querySelector<HTMLInputElement>('input:not([type=hidden])')?.focus({ preventScroll: true });
+  if (focus) focusHeading($(`s-${id}`).querySelector<HTMLElement>('h1'));
+}
+function goStep(i: number) {
+  renderStep(i);
+  pushNav(STEPS[at]);
+}
+function showByKm(km: string) {
+  if (!(ALL_STEPS as readonly string[]).includes(km)) km = STEPS[0];
+  if (!STEPS.includes(km)) STEPS = [...ALL_STEPS];
+  renderStep(STEPS.indexOf(km));
+}
+function stepBack() {
+  if (at === 0) return;
+  if ((hs()?.d ?? 0) > 0) history.back();
+  else { renderStep(at - 1); replaceNav(STEPS[at]); }
 }
 
 input('name').value = store.get('km-name');
@@ -213,7 +254,7 @@ $('s-code').addEventListener('submit', async (e) => {
   $('code-go').toggleAttribute('disabled', false);
   if (missing) { $('code-err').textContent = notFound(entered); input('code-in').focus(); return; }
   code = entered;
-  try { history.replaceState(null, '', `${location.pathname}?${new URLSearchParams({ ...Object.fromEntries(params), code })}`); } catch { /* optional */ }
+  try { history.replaceState(history.state, '', `${location.pathname}?${new URLSearchParams({ ...Object.fromEntries(params), code })}#${cur.km}`); } catch { /* optional */ }
   goStep(at + 1);
 });
 $('s-name').addEventListener('submit', (e) => {
@@ -223,18 +264,35 @@ $('s-name').addEventListener('submit', (e) => {
   goStep(at + 1);
 });
 $('s-mode').addEventListener('submit', (e) => e.preventDefault());
-$('back').addEventListener('click', () => goStep(at - 1));
-goStep(0);
+$('back').addEventListener('click', stepBack);
+$('change-code').addEventListener('click', () => {
+  STEPS = [...ALL_STEPS];
+  input('code-in').value = code;
+  $('code-err').textContent = '';
+  renderStep(0);
+  pushNav('code');
+  input('code-in').focus({ preventScroll: true });
+});
+{
+  const st = hs();
+  const sampleParam = params.has('sample');
+  if (st && (st.km === 'play' || st.km === 'over') && !sampleParam) {
+    if (st.sample) { showByKm(st.from ?? STEPS[0]); replaceNav(STEPS[at]); }
+    else if (CODE_RE.test(code)) { pendingRejoin = st.km === 'play'; showByKm('mode'); replaceNav('mode', { dup: true }); }
+    else { showByKm('code'); replaceNav('code'); }
+  } else if (st && (ALL_STEPS as readonly string[]).includes(st.km) && !sampleParam) {
+    showByKm(st.km === 'code' && CODE_RE.test(code) ? STEPS[0] : st.km);
+    cur = st;
+  } else {
+    renderStep(0, false);
+    if (!sampleParam) { replaceNav(STEPS[0]); input(STEPS[0] === 'code' ? 'code-in' : 'name').focus({ preventScroll: true }); }
+  }
+}
 if (CODE_RE.test(code) && !params.has('sample')) {
   const checked = code;
   void roomMissing(checked).then((missing) => {
-    if (!missing || code !== checked || !$('play').hidden) return;
-    STEPS = ['code', 'name', 'mode'];
-    code = '';
-    try { history.replaceState(null, '', location.pathname); } catch { /* optional */ }
-    input('code-in').value = checked;
-    goStep(0);
-    $('code-err').textContent = notFound(checked);
+    if (!missing || code !== checked || active || at !== 0) return;
+    codeGone(checked);
   });
 }
 
@@ -272,6 +330,16 @@ function celebrate(text: string) {
   burst.classList.remove('go');
   void burst.offsetWidth;
   burst.classList.add('go');
+}
+
+function codeGone(checked: string) {
+  STEPS = [...ALL_STEPS];
+  code = '';
+  try { history.replaceState({ km: 'code', d: hs()?.d ?? 0 }, '', `${location.pathname}#code`); } catch { /* optional */ }
+  cur = { km: 'code', d: hs()?.d ?? 0 };
+  input('code-in').value = checked;
+  renderStep(0);
+  $('code-err').textContent = notFound(checked);
 }
 
 function show(r: Reading) {
@@ -372,6 +440,7 @@ function drawSkeleton(f: PoseFrame, good: boolean) {
 
 function showError(kind: 'camera' | 'tracker' | 'motion', text: string) {
   setStage('error');
+  focusHeading($('err-title'));
   $('err-title').textContent = kind === 'camera' ? 'We cannot see the camera' : kind === 'tracker' ? 'The body tracker did not start' : 'Motion is not available';
   $('err-text').textContent = text;
   const actions = $('err-actions');
@@ -421,32 +490,37 @@ function switchMode(m: Mode) {
 }
 
 async function startCamera() {
+  const sid = session;
   stream?.getTracks().forEach((t) => t.stop());
   $('off').hidden = true;
   if (!framed) $('frame-msg').textContent = 'Starting the camera...';
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
   } catch {
+    if (sid !== session) return;
     showError('camera', 'Allow camera access in your browser, then try again. Or count your steps with the movement of your phone instead.');
     return;
   }
   $('cam').classList.toggle('flip', facing === 'user');
+  if (sid !== session) { stopCamera(); return; }
   const video = $<HTMLVideoElement>('video');
   video.srcObject = stream;
   await video.play().catch(() => {});
   tracker ??= new Tracker();
   if (!framed) $('frame-msg').textContent = 'Loading the body tracker...';
   try { await tracker.load(); } catch {
+    if (sid !== session) return;
     showError('tracker', 'This browser could not load the body tracker. You can count your steps with the movement of your phone instead.');
     return;
   }
+  if (sid !== session) return;
   info.delegate = tracker.delegate;
   if (running) return;
   running = true;
   if (!framed) $('frame-msg').textContent = FRAME_MESSAGES.nobody;
   let lastTime = -1;
   const loop = async () => {
-    if (!running) return;
+    if (!running || sid !== session) return;
     if (video.readyState >= 2 && video.videoWidth && video.currentTime !== lastTime) {
       lastTime = video.currentTime;
       try { onFrame(await tracker!.detect(video, performance.now())); info.frames = tracker!.frames; } catch { /* skip a bad frame */ }
@@ -457,23 +531,28 @@ async function startCamera() {
 }
 
 async function startMotionMode() {
+  const sid = session;
   show({ ...reading, status: 'idle', prompt: 'Carry the phone and walk.' });
   try {
-    stopMotion = await startMotion(pedometer, () => {
+    const stop = await startMotion(pedometer, () => {
       show({ status: pedometer.walking ? 'ok' : 'walk', prompt: pedometer.walking ? 'Nice walking!' : 'Walk with the phone in your hand or pocket.', step: pedometer.stepLength, speed: pedometer.speed, steps: pedometer.steps, distance: pedometer.distance, newSteps: 1 });
     });
+    if (sid !== session) { stop(); return; }
+    stopMotion = stop;
     clearInterval(motionTimer);
     motionTimer = window.setInterval(() => {
       if (pedometer.steps === 0 && !pedometer.walking) return;
       show({ ...reading, status: pedometer.walking ? 'ok' : 'walk', prompt: pedometer.walking ? 'Nice walking!' : 'Keep walking.', speed: pedometer.speed, step: pedometer.stepLength, steps: pedometer.steps, distance: pedometer.distance });
     }, 500);
   } catch (e) {
+    if (sid !== session) return;
     showError('motion', (e as Error).message || 'The motion sensors are not available here. Try the camera instead.');
   }
 }
 
 function onMessage(m: Wire) {
   if (m.type === 'welcome') {
+    joined = true;
     myName = String(m.name);
     setWho(myName, String(m.color), typeof m.team === 'string' ? m.team : m.team === null ? undefined : myTeam || undefined);
     hostOn = m.host === true;
@@ -499,6 +578,8 @@ function enterPlay(name: string) {
 }
 
 function begin() {
+  pendingRejoin = false;
+  $('rejoin').hidden = true;
   height = clampHeight(Number(input('cm').value) / 100);
   const name = cleanLabel(input('name').value) || suggestion;
   myName = name;
@@ -510,7 +591,13 @@ function begin() {
   mode = input('mode').value as Mode;
   analyzer = new WalkAnalyzer(height);
   pedometer = new Pedometer(height);
+  active = 'walk';
+  joined = false;
+  ended = false;
+  session++;
+  pushNav('play');
   enterPlay(name);
+  focusHeading($('play-title'));
   $('play').classList.toggle('nocam', mode === 'motion');
   $('cam-col').hidden = mode === 'motion';
   $('flip').hidden = mode === 'motion';
@@ -525,7 +612,8 @@ function begin() {
     if (final) { endWalk(); return; }
     setLink();
   });
-  setInterval(send, 250);
+  clearInterval(sendTimer);
+  sendTimer = window.setInterval(send, 250);
   try { (navigator as unknown as { wakeLock?: { request(t: string): Promise<unknown> } }).wakeLock?.request('screen').catch(() => {}); } catch { /* optional */ }
   show({ ...reading, prompt: 'Getting ready...' });
   if (mode === 'motion') void startMotionMode();
@@ -534,23 +622,131 @@ function begin() {
 }
 
 function endWalk() {
+  if (!joined && active === 'walk') { stopPlay(); codeGone(code); return; }
+  const sum = reading.steps ? `You walked ${reading.steps} steps and ${Math.round(reading.distance)} m.` : 'Thanks for joining.';
+  stopPlay();
   ended = true;
-  socket?.close();
-  stopCamera();
-  stopMotion?.();
-  clearInterval(motionTimer);
   $('play').hidden = true;
   $('over').hidden = false;
-  $('over-sum').textContent = reading.steps ? `You walked ${reading.steps} steps and ${Math.round(reading.distance)} m.` : 'Thanks for joining.';
+  $('bar').hidden = true;
+  $('over-sum').textContent = sum;
+  replaceNav('over');
+  focusHeading($('over-title'));
 }
 
+function resetPlayUI() {
+  reading = { status: 'idle', prompt: 'Getting ready...', step: null, speed: null, steps: 0, distance: 0, newSteps: 0 };
+  framed = false; gate = new FramingGate(); sampling = false; sentKey = ''; lastLine = reading.prompt;
+  reached.clear(); celebrationUntil = 0; clearTimeout(celebrationTimer);
+  $('cam').className = 'cam';
+  $('video').hidden = false;
+  $<HTMLVideoElement>('video').srcObject = null;
+  for (const id of ['sample-tag', 'sample-stop', 'hint', 'allin', 'off', 'teach']) $(id).hidden = true;
+  $('flip').hidden = false;
+  $('play').classList.remove('nocam');
+  $('cam-col').hidden = false;
+  $('motion-note').hidden = true;
+  $('err-actions').innerHTML = '';
+  $('avatar').style.background = '';
+  $('avatar').style.color = '';
+  ['head', 'hips', 'feet'].forEach((k) => $('chk-' + k).classList.remove('ok'));
+  $('hold-bar').style.width = '0';
+  $('frame-panel').dataset.state = 'idle';
+  $('frame-msg').textContent = 'Getting ready...';
+  $('team-chip').hidden = true;
+  setStage('framing');
+  show(reading);
+}
+
+function stopPlay() {
+  session++;
+  active = null;
+  clearInterval(sendTimer); clearInterval(sampleTimer); clearInterval(motionTimer);
+  socket?.close(); socket = null; online = false; hostOn = false;
+  stopCamera();
+  stopMotion?.(); stopMotion = null;
+  resetPlayUI();
+}
+
+function openConfirm() {
+  if (confirmOpen) return;
+  confirmOpen = true;
+  lastFocus = document.activeElement as HTMLElement | null;
+  $('leave-dialog').hidden = false;
+  $('leave-no').focus();
+}
+function closeConfirm() {
+  if (!confirmOpen) return;
+  confirmOpen = false;
+  $('leave-dialog').hidden = true;
+  lastFocus?.focus({ preventScroll: true });
+}
+function leave() {
+  closeConfirm();
+  quiet = true;
+  if ((hs()?.d ?? 0) > 0) { history.back(); return; }
+  quiet = false;
+  const from = cur.from;
+  stopPlay();
+  try { history.replaceState(history.state, '', `${location.pathname}${location.search.replace(/([?&])sample=1&?/, '$1').replace(/[?&]$/, '')}`); } catch { /* optional */ }
+  params.delete('sample');
+  showByKm(from ?? STEPS[0]);
+  replaceNav(STEPS[at]);
+}
+window.addEventListener('popstate', (e) => {
+  const prev = cur;
+  const n: Nav = e.state && typeof e.state.km === 'string' ? (e.state as Nav) : { km: STEPS[0], d: 0 };
+  cur = n;
+  if (active === 'walk' && !quiet && $('play').dataset.stage !== 'error') {
+    pushNav('play');
+    if (confirmOpen) closeConfirm(); else openConfirm();
+    return;
+  }
+  quiet = false;
+  closeConfirm();
+  if (active) stopPlay();
+  if (n.km === 'play' || n.km === 'over') {
+    showByKm(n.from ?? 'mode');
+    replaceNav(STEPS[at]);
+    return;
+  }
+  if (prev.dup && n.km === prev.km) { history.back(); return; }
+  showByKm(n.km);
+});
+document.addEventListener('keydown', (e) => {
+  if (!confirmOpen) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeConfirm(); }
+  else if (e.key === 'Tab') {
+    const a = $('leave-no'), b = $('leave-yes');
+    if (e.shiftKey && document.activeElement === a) { e.preventDefault(); b.focus(); }
+    else if (!e.shiftKey && document.activeElement === b) { e.preventDefault(); a.focus(); }
+  }
+});
+$('leave').addEventListener('click', () => { if (active === 'walk' && $('play').dataset.stage !== 'error') openConfirm(); else leave(); });
+$('leave-no').addEventListener('click', closeConfirm);
+$('leave-yes').addEventListener('click', leave);
+
 function beginSample() {
+  const direct = params.has('sample');
+  const from = STEPS[at];
   height = clampHeight(Number(input('cm').value) / 100);
   analyzer = new WalkAnalyzer(height);
   sampling = true;
+  active = 'sample';
+  session++;
+  if (direct && !hs()) {
+    const clean = new URLSearchParams(location.search);
+    clean.delete('sample');
+    const q = clean.toString();
+    const n: Nav = { km: STEPS[0], d: 0 };
+    try { history.replaceState(n, '', `${location.pathname}${q ? `?${q}` : ''}#${n.km}`); } catch { /* optional */ }
+    cur = n;
+    pushNav('play', { sample: true, from: STEPS[0] });
+  } else pushNav('play', { sample: true, from });
   mode = 'camera';
   const walker = new ScriptedWalker(height, height * 0.42, 2);
   enterPlay('Sample walker');
+  focusHeading($('play-title'));
   $('avatar').style.background = 'var(--brand)';
   $('avatar').style.color = '#fff';
   setStage('framing');
@@ -574,8 +770,16 @@ function beginSample() {
 }
 $('go').addEventListener('click', begin);
 $('sample-walk').addEventListener('click', beginSample);
-$('sample-stop').addEventListener('click', () => { location.href = location.pathname + location.search.replace(/[?&]sample=1/, ''); });
-$('again').addEventListener('click', () => { location.href = location.pathname; });
+$('sample-stop').addEventListener('click', leave);
+$('again').addEventListener('click', () => {
+  STEPS = [...ALL_STEPS];
+  code = '';
+  input('code-in').value = '';
+  $('code-err').textContent = '';
+  try { history.replaceState(history.state, '', `${location.pathname}#code`); } catch { /* optional */ }
+  renderStep(0);
+  replaceNav('code');
+});
 if (params.has('sample')) beginSample();
 $('flip').addEventListener('click', () => { facing = facing === 'user' ? 'environment' : 'user'; void startCamera(); });
 window.addEventListener('pagehide', () => { running = false; clearInterval(sampleTimer); socket?.close(); stream?.getTracks().forEach((t) => t.stop()); stopMotion?.(); });
@@ -583,7 +787,7 @@ window.addEventListener('pagehide', () => { running = false; clearInterval(sampl
 if (testMode) {
   (window as unknown as Record<string, unknown>).__kmwalk = {
     feed(frames: PoseFrame[]) { for (const f of frames) onFrame(f); return reading; },
-    get info() { return { ...info, status: reading.status, online: online && hostOn, framed, ended }; },
+    get info() { return { ...info, status: reading.status, online: online && hostOn, framed, ended, screen: cur.km }; },
     get reading() { return reading; },
   };
 }
