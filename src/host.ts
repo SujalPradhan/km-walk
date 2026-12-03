@@ -24,6 +24,7 @@ const SAMPLE_TEAMS = ['Sunrise', 'Hikers', 'Comets'];
 const app = document.querySelector<HTMLElement>('#app')!;
 app.innerHTML = `
 <header class="top">
+  <button class="ctl back" id="nav-back" aria-label="Back"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>Back</button>
   <h1 class="brand"><i aria-hidden="true"></i>Kilometre <span>Walk</span></h1>
   <span class="seg ctl" id="mode" role="group" aria-label="Mode"><button data-mode="class" class="on">Class</button><button data-mode="team">Team</button></span>
   <label class="goal ctl" id="goal" hidden>Goal <input id="goal-km" type="number" min="0.1" max="1000" step="0.5" value="5"> km</label>
@@ -34,15 +35,17 @@ app.innerHTML = `
 </header>
 
 <main>
+<div class="ended glass" id="ended" role="alert" hidden><span>This walk has ended.</span><button class="primary" id="ended-new">Start a new walk</button></div>
 <section class="screen" id="screen-start">
   <div class="hero">
     <p class="eyebrow">Walk together, count every step</p>
-    <h2 class="display">Walk a <em>kilometre</em> together.</h2>
+    <h2 class="display" id="start-title" tabindex="-1">Walk a <em>kilometre</em> together.</h2>
     <p class="lead">Walk together, count every step, fill the kilometre. Everyone joins from a phone or laptop, no sign up.</p>
     <div class="choices">
       <button class="choice glass" id="start-class"><span class="disc">${ICONS.school}</span><span class="ct"><b>Class walk</b><span>A class fills one kilometre together</span></span></button>
       <button class="choice glass" id="start-team"><span class="disc">${ICONS.team}</span><span class="ct"><b>Team walk</b><span>A workplace team works towards a km goal</span></span></button>
     </div>
+    <button class="primary return" id="return-walk" hidden>Return to walk</button>
     <p class="error" id="start-error" role="alert" hidden></p>
     <div class="samples-slot" id="samples-start"><div class="samples" id="samples">
       <button class="link" id="sample-start"><span class="disc">${ICONS.play}</span>See a sample class</button>
@@ -54,6 +57,7 @@ app.innerHTML = `
 
 <section class="screen" id="screen-lobby">
   <div class="lobby">
+    <h2 class="sr" id="lobby-title" tabindex="-1">Join the walk</h2>
     <div class="lobby-qr glass" id="lobby-join-slot"><div class="joinbox" id="joinbox">
       <canvas id="qr" width="640" height="640" aria-label="QR code to join"></canvas>
       <div class="joininfo"><p class="eyebrow">Join with code</p><div class="code" id="code">-----</div><div class="url" id="join-url"></div><a class="here" id="join-here" target="_blank" rel="noopener">Join from this computer</a></div>
@@ -72,6 +76,7 @@ app.innerHTML = `
 
 <section class="screen" id="screen-live">
   <div class="livegrid">
+    <h2 class="sr" id="live-title" tabindex="-1">Live walk</h2>
     <div class="main">
       <div class="sample-banner" id="sample-banner" hidden><span><b>Sample class.</b> Made-up students walking in real time. Nothing is sent or saved.</span><span class="grow"></span><button id="sample-exit">Exit sample</button></div>
       <div class="total glass" id="total">
@@ -107,14 +112,21 @@ app.innerHTML = `
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <div class="modal" id="confirm" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-  <div class="modal-card small">
+  <div class="modal-card small" tabindex="-1">
     <h2 id="confirm-title">Start again?</h2>
     <p>This clears everyone's steps and distance. People stay in the room.</p>
     <div class="report-actions"><button id="confirm-no">Keep walking</button><button id="confirm-yes" class="primary">Yes, start again</button></div>
   </div>
 </div>
+<div class="modal" id="leave" hidden role="dialog" aria-modal="true" aria-labelledby="leave-title">
+  <div class="modal-card small">
+    <h2 id="leave-title">Leave this walk?</h2>
+    <p>You can come back to it from the start screen.</p>
+    <div class="report-actions"><button id="leave-no">Stay</button><button id="leave-yes" class="primary">Leave</button></div>
+  </div>
+</div>
 <div class="modal report" id="report" hidden>
-  <div class="modal-card report-card">
+  <div class="modal-card report-card" tabindex="-1">
     <div class="sheet-x"><button id="report-x">Close</button></div>
     <h2 id="report-headline"></h2>
     <p id="report-sub"></p>
@@ -127,7 +139,7 @@ app.innerHTML = `
   </div>
 </div>
 <div class="modal report" id="profile" hidden>
-  <div class="modal-card report-card">
+  <div class="modal-card report-card" tabindex="-1">
     <div class="sheet-x"><button id="profile-x">Close</button></div>
     <div class="sample-banner" id="profile-banner"><span id="profile-banner-text"></span><span class="grow"></span><button id="profile-exit">Exit sample</button></div>
     <div id="profile-body"></div>
@@ -142,6 +154,7 @@ let view = real;
 let sample: { cls: SampleClass; t0: number; speed: number; step: number; done: boolean; timer: number } | null = null;
 let saved = { prompt: 0, revealed: false };
 const sampleSpeed = Math.min(30, Math.max(1, Number(new URLSearchParams(location.search).get('samplespeed')) || 1));
+let screen: 'start' | 'room' | 'sample' = 'start', leaving = false, leaveFromPop = false, roomEnded = false;
 let starting = false, booted = false, started = false, rosterSeen = false, nextN = 0;
 let prompt = 0, teamMode = false, goalKm = 5, socket: RoomSocket | null = null, room: RoomInfo | null = null, revealed = false, queued = false;
 let flags = { half: false, goal: false };
@@ -296,7 +309,7 @@ function nextLine(): string {
 function currentView(): 'boot' | 'start' | 'lobby' | 'live' {
   if (!booted) return 'boot';
   if (sample) return 'live';
-  if (!room) return 'start';
+  if (!room || screen !== 'room') return 'start';
   if (started || [...real.people.values()].some((p) => p.steps > 0)) return real.people.size ? 'live' : 'lobby';
   return 'lobby';
 }
@@ -305,6 +318,7 @@ function setView() {
   const v = currentView();
   if (document.body.dataset.view !== v) {
     document.body.dataset.view = v;
+    if (v !== 'boot') requestAnimationFrame(() => $(v === 'start' ? 'start-title' : v === 'lobby' ? 'lobby-title' : 'live-title').focus({ preventScroll: true }));
     if (v === 'lobby') $('lobby-join-slot').appendChild($('joinbox'));
     if (v === 'live') $('live-join-slot').appendChild($('joinbox'));
     $('joinbox').className = `joinbox ${v === 'lobby' ? 'big' : 'small'}`;
@@ -315,6 +329,9 @@ function setView() {
 function render() {
   queued = false;
   setView();
+  const ret = $('return-walk');
+  ret.hidden = !(room && screen === 'start' && !roomEnded);
+  ret.textContent = room ? `Return to walk ${room.code}` : 'Return to walk';
   renderCards();
   if (!sample && currentView() === 'lobby') renderLobby();
   const { pr } = renderTotal();
@@ -362,7 +379,7 @@ function onMessage(m: Wire) {
     schedule();
   } else if (m.type === 'stats') {
     const p = real.people.get(String(m.from));
-    if (p) { apply(p, m as unknown as Record<string, number | string>); p.on = true; if (view === real) celebrate(p); if (p.steps > 0) started = true; schedule(); }
+    if (p) { apply(p, m as unknown as Record<string, number | string>); p.on = true; if (view === real) celebrate(p); if (p.steps > 0 && !started) { started = true; store.set(); } schedule(); }
   }
 }
 function apply(p: Person, s: Record<string, number | string>) {
@@ -370,8 +387,8 @@ function apply(p: Person, s: Record<string, number | string>) {
 }
 
 const store = {
-  get(): { team: boolean; goal: number } | null { try { return JSON.parse(sessionStorage.getItem('km-host') || 'null'); } catch { return null; } },
-  set() { try { sessionStorage.setItem('km-host', JSON.stringify({ team: teamMode, goal: goalKm })); } catch { /* optional */ } },
+  get(): { team: boolean; goal: number; started?: boolean } | null { try { return JSON.parse(sessionStorage.getItem('km-host') || 'null'); } catch { return null; } },
+  set() { try { sessionStorage.setItem('km-host', JSON.stringify({ team: teamMode, goal: goalKm, started })); } catch { /* optional */ } },
 };
 
 async function savedRoom(): Promise<RoomInfo | null> {
@@ -398,6 +415,8 @@ function setMode(team: boolean) {
 
 function enterRoom(info: RoomInfo) {
   room = info;
+  roomEnded = false;
+  $('ended').hidden = true;
   $('code').textContent = room.code;
   const link = joinLink(room.code);
   $('join-url').textContent = link.replace(/^https?:\/\//, '');
@@ -405,7 +424,8 @@ function enterRoom(info: RoomInfo) {
   const qr = $<HTMLCanvasElement>('qr');
   void QRCode.toCanvas(qr, link, { width: 640, margin: 2, errorCorrectionLevel: 'M', color: { dark: '#1d2433', light: '#ffffff' } }).then(() => { qr.style.width = ''; qr.style.height = ''; });
   socket = new RoomSocket(() => streamUrl(room!.code, { role: 'host', token: room!.token }), onMessage, (on, final) => {
-    if (!sample) { $('conn').textContent = final ? 'Room ended. Reload to start a new one.' : on ? 'Live' : 'Reconnecting...'; $('conn').classList.toggle('live', on); }
+    if (final) { roomEnded = true; $('ended').hidden = false; try { sessionStorage.removeItem('km-room'); } catch { /* optional */ } render(); }
+    if (!sample) { $('conn').textContent = final ? 'Walk ended' : on ? 'Live' : 'Reconnecting...'; $('conn').classList.toggle('live', on); }
     if (on && !sample) socket?.send({ type: 'state', state: { prompt } });
   });
   if (!sample) { $('conn').textContent = 'Connecting...'; }
@@ -413,16 +433,20 @@ function enterRoom(info: RoomInfo) {
 }
 
 async function begin(team: boolean) {
-  if (starting || room) return;
+  if (starting) return;
   starting = true;
   const btns = [$('start-class'), $('start-team')] as HTMLButtonElement[];
   btns.forEach((b) => { b.disabled = true; });
   $('start-error').hidden = true;
   try {
     const info = await createRoom();
+    closeRoom();
     try { sessionStorage.setItem('km-room', JSON.stringify(info)); } catch { /* optional */ }
     setMode(team);
     enterRoom(info);
+    screen = 'room';
+    pushBase('room');
+    render();
   } catch (e) {
     $('start-error').textContent = (e as Error).message || 'Could not start a room. Try again.';
     $('start-error').hidden = false;
@@ -432,11 +456,85 @@ async function begin(team: boolean) {
   }
 }
 
+function closeRoom() {
+  socket?.close();
+  socket = null;
+  room = null;
+  roomEnded = false;
+  real.people.clear();
+  real.cards.clear();
+  if (view === real) $('cards').replaceChildren();
+  started = false;
+  rosterSeen = false;
+  teamAnn.clear();
+  flags = { half: false, goal: false };
+  $('ended').hidden = true;
+  try { sessionStorage.removeItem('km-room'); } catch { /* optional */ }
+}
+
+type Ov = 'report' | 'profile' | 'confirm';
+interface NavState { km: 'start' | 'room' | 'sample'; ov?: Ov; d: number; id?: string }
+const nstate = (): NavState | null => (history.state && history.state.km ? history.state : null);
+const depth = () => nstate()?.d ?? 0;
+const pushBase = (km: NavState['km']) => history.pushState({ km, d: 0 } satisfies NavState, '');
+const pushOv = (ov: Ov, id?: string) => history.pushState({ km: nstate()?.km ?? screen, ov, d: depth() + 1, id } satisfies NavState, '');
+const focusSheet = (id: string) => requestAnimationFrame(() => $(id).querySelector<HTMLElement>('.modal-card')?.focus({ preventScroll: true }));
+function closeOverlay() { if (nstate()?.ov) history.back(); else { $('report').hidden = true; $('profile').hidden = true; $('confirm').hidden = true; } }
+const exitSampleNav = () => history.go(-(1 + depth()));
+
+function askLeave(fromPop: boolean) {
+  leaveFromPop = fromPop;
+  $('leave').hidden = false;
+  $('leave-no').focus();
+}
+function leaveNo() {
+  if ($('leave').hidden) return;
+  $('leave').hidden = true;
+  if (leaveFromPop) pushBase('room');
+  leaveFromPop = false;
+}
+function leaveYes() {
+  $('leave').hidden = true;
+  if (leaveFromPop) { leaveFromPop = false; screen = 'start'; render(); return; }
+  leaving = true;
+  history.back();
+}
+
+let shownProfile = '';
+function applyOverlay(st: NavState | null) {
+  const ov = st?.ov;
+  if (ov === 'profile' && st?.id) { if ($('profile').hidden || shownProfile !== st.id) fillProfile(st.id); $('profile').hidden = false; } else $('profile').hidden = true;
+  const wasReport = !$('report').hidden;
+  $('report').hidden = !(ov === 'report' || (ov === 'profile' && wasReport));
+  if (ov === 'report' && !wasReport) fillReport(currentReport());
+  $('confirm').hidden = ov !== 'confirm';
+  if (ov === 'confirm') $('confirm-yes').focus();
+}
+
+function applyState(st: NavState | null) {
+  const km = st?.km ?? 'start';
+  if (km === 'sample') {
+    if (!sample) startSample(false);
+    screen = 'sample';
+    $('leave').hidden = true;
+  } else {
+    if (sample) exitSample();
+    if (km === 'room' && room) screen = 'room';
+    else if (km === 'room') { screen = 'start'; history.replaceState({ km: 'start', d: 0 } satisfies NavState, ''); }
+    else if (screen === 'room' && !leaving) { askLeave(true); applyOverlay(null); render(); return; }
+    else screen = 'start';
+    if (km === 'start') $('leave').hidden = true;
+  }
+  leaving = false;
+  applyOverlay(st);
+  render();
+}
+
 function rowsOf(): { name: string; color: string; steps: number; dist: number; step: number; speed: number }[] {
   return [...view.people.values()].map((p) => ({ name: p.name, color: p.color, steps: p.steps, dist: p.dist, step: p.step, speed: p.speed }));
 }
 
-function showReport(r: Report) {
+function fillReport(r: Report) {
   $('report-headline').textContent = r.headline;
   $('report-sub').textContent = r.sub;
   $('report-facts').innerHTML = r.facts.map(() => '<li></li>').join('');
@@ -457,22 +555,33 @@ function showReport(r: Report) {
   $('report-weeks').hidden = !sample;
   $('report').classList.toggle('pickable', !!sample);
   if (sample) $('report-weeks').innerHTML = overviewHtml(buildOverview(sampleHistories()));
+}
+function showReport(r: Report) {
+  fillReport(r);
+  if ($('report').hidden) pushOv('report');
   $('report').hidden = false;
+  focusSheet('report');
 }
 
 let histories: ReturnType<typeof buildHistory> | null = null;
 function sampleHistories() { return (histories ??= buildHistory(sample?.cls)); }
 
-function openProfile(id: string) {
+function fillProfile(id: string) {
+  shownProfile = id;
   const team = id === TEAMMATE_ID;
   const h = team ? buildTeammate() : sampleHistories().find((x) => x.id === id);
   if (!h) return;
   $('profile-body').innerHTML = profileHtml(buildProfile(h));
   $('profile-banner-text').innerHTML = `<b>${team ? 'Sample teammate' : sample ? 'Sample class' : 'Sample student'}.</b> ${team ? 'Made-up weekly walks.' : sample ? 'Made-up students.' : 'Made-up walking history.'} Nothing is sent or saved.`;
   $('profile-class').hidden = !!sample || team;
-  $('profile').hidden = false;
   $('profile').scrollTop = 0;
   $('profile-body').parentElement!.scrollTop = 0;
+}
+function openProfile(id: string) {
+  fillProfile(id);
+  if ($('profile').hidden) pushOv('profile', id);
+  $('profile').hidden = false;
+  focusSheet('profile');
 }
 function closeProfile() { $('profile').hidden = true; }
 
@@ -507,8 +616,10 @@ function sampleTick() {
   schedule();
 }
 
-function startSample() {
+function startSample(push = true) {
   if (sample) return;
+  if (push) pushBase('sample');
+  screen = 'sample';
   saved = { prompt, revealed };
   view = { people: new Map(), cards: new Map() };
   $('cards').replaceChildren();
@@ -553,7 +664,7 @@ function restartSample() {
   $('report').hidden = true;
   const keep = saved;
   document.body.classList.remove('sampling');
-  startSample();
+  startSample(false);
   saved = keep;
 }
 
@@ -567,23 +678,28 @@ function resetWalk() {
 
 $('start-class').addEventListener('click', () => void begin(false));
 $('start-team').addEventListener('click', () => void begin(true));
-$('lobby-go').addEventListener('click', () => { started = true; render(); });
-$('sample-start').addEventListener('click', startSample);
+$('lobby-go').addEventListener('click', () => { started = true; store.set(); render(); });
+$('sample-start').addEventListener('click', () => startSample());
 const openFeatured = () => openProfile(FEATURED_ID);
 $('sample-student').addEventListener('click', openFeatured);
 $('sample-teammate').addEventListener('click', () => openProfile(TEAMMATE_ID));
-$('profile-close').addEventListener('click', closeProfile);
-$('profile-exit').addEventListener('click', () => { if (sample) exitSample(); else closeProfile(); });
+$('profile-close').addEventListener('click', closeOverlay);
+$('profile-exit').addEventListener('click', () => { if (sample) exitSampleNav(); else closeOverlay(); });
 $('profile-class').addEventListener('click', () => { closeProfile(); startSample(); });
 const personByName = (name: string) => sample?.cls.people.find((p) => p.name === name);
 $('report-table').addEventListener('click', (e) => { const tr = (e.target as HTMLElement).closest<HTMLElement>('tr[data-name]'); const p = tr && personByName(tr.dataset.name!); if (p) openProfile(p.id); });
 $('cards').addEventListener('click', (e) => { const id = (e.target as HTMLElement).closest<HTMLElement>('.lrow')?.dataset.id; if (sample && id) openProfile(id); });
 $('cards').addEventListener('keydown', (e) => { const el = (e.target as HTMLElement).closest<HTMLElement>('.lrow'); if (sample && el && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openProfile(el.dataset.id!); } });
-$('sample-exit').addEventListener('click', exitSample);
+$('sample-exit').addEventListener('click', exitSampleNav);
+$('nav-back').addEventListener('click', () => { if (sample) exitSampleNav(); else if (screen === 'room') askLeave(false); });
+$('return-walk').addEventListener('click', () => { if (!room) return; screen = 'room'; pushBase('room'); render(); });
+$('ended-new').addEventListener('click', () => { closeRoom(); if (screen === 'room') { leaving = true; history.back(); } else render(); });
+$('leave-no').addEventListener('click', leaveNo);
+$('leave-yes').addEventListener('click', leaveYes);
 $('report-open').addEventListener('click', () => showReport(currentReport()));
-$('report-close').addEventListener('click', () => { $('report').hidden = true; });
-$('report-x').addEventListener('click', () => { $('report').hidden = true; });
-$('profile-x').addEventListener('click', closeProfile);
+$('report-close').addEventListener('click', closeOverlay);
+$('report-x').addEventListener('click', closeOverlay);
+$('profile-x').addEventListener('click', closeOverlay);
 
 $('mode').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-mode]');
@@ -598,13 +714,16 @@ $('next').addEventListener('click', () => setPrompt(prompt + 1));
 $('reveal').addEventListener('click', () => { revealed = true; renderPrompts(); });
 $('reset').addEventListener('click', () => {
   if (sample) { restartSample(); return; }
+  if (!$('confirm').hidden) return;
+  pushOv('confirm');
   $('confirm').hidden = false;
   $('confirm-yes').focus();
 });
-$('confirm-no').addEventListener('click', () => { $('confirm').hidden = true; });
-$('confirm-yes').addEventListener('click', () => { $('confirm').hidden = true; resetWalk(); });
+$('confirm-no').addEventListener('click', closeOverlay);
+$('confirm-yes').addEventListener('click', () => { closeOverlay(); resetWalk(); });
+window.addEventListener('popstate', () => applyState(nstate()));
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { $('confirm').hidden = true; if (!$('profile').hidden) closeProfile(); else $('report').hidden = true; }
+  if (e.key === 'Escape') { if (!$('leave').hidden) leaveNo(); else if (nstate()?.ov) closeOverlay(); return; }
   if ((e.target as HTMLElement).tagName === 'INPUT' || document.body.dataset.view !== 'live') return;
   if (e.key === 'ArrowRight') setPrompt(prompt + 1);
   if (e.key === 'ArrowLeft') setPrompt(prompt - 1);
@@ -613,14 +732,31 @@ setInterval(render, 1000);
 renderPrompts();
 
 const query = new URLSearchParams(location.search);
-void (async () => {
-  if (query.has('sample')) { startSample(); return; }
-  if (query.has('profile')) { booted = true; render(); openFeatured(); return; }
+async function resumeRoom() {
   const info = await savedRoom();
+  if (!info) return false;
+  const s = store.get();
+  if (s) { goalKm = s.goal > 0 ? s.goal : 5; setMode(!!s.team); started = !!s.started; }
+  enterRoom(info);
+  return true;
+}
+void (async () => {
+  const st = nstate();
+  if (!st) {
+    const url = location.href;
+    history.replaceState({ km: 'start', d: 0 } satisfies NavState, '', location.pathname);
+    if (query.has('sample')) { history.pushState({ km: 'sample', d: 0 } satisfies NavState, '', url); booted = true; startSample(false); return; }
+    if (query.has('profile')) { booted = true; render(); openProfile(FEATURED_ID); return; }
+    const ok = await resumeRoom();
+    booted = true;
+    if (ok) { screen = 'room'; pushBase('room'); }
+    render();
+    return;
+  }
   booted = true;
-  if (info) {
-    const s = store.get();
-    if (s) { goalKm = s.goal > 0 ? s.goal : 5; setMode(!!s.team); }
-    enterRoom(info);
-  } else render();
+  if (st.km === 'sample') { startSample(false); }
+  else if (await resumeRoom()) screen = st.km === 'room' ? 'room' : 'start';
+  else if (st.km === 'room') history.replaceState({ km: 'start', d: 0 } satisfies NavState, '');
+  render();
+  if (st.ov) history.back();
 })();
