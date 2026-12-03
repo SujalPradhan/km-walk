@@ -1,78 +1,134 @@
 import QRCode from 'qrcode';
-import { compare, fastest, formatDistance, formatDuration, KM, minutesPerKm, progress, totalDistance } from './core/kilometre.ts';
+import { compare, fastest, formatDistance, formatDuration, KM, progress, totalDistance } from './core/kilometre.ts';
 import { PROMPTS } from './core/prompts.ts';
 import { buildReport, buildSampleClass, sampleAnswers, sampleAt, SAMPLE_ROOM_M, SAMPLE_SECONDS, sampleReport, scriptAt, type Report, type SampleClass } from './core/sample.ts';
 import { buildHistory, buildTeammate, FEATURED_ID, TEAMMATE_ID } from './core/history.ts';
 import { buildOverview, buildProfile } from './core/profile.ts';
 import { overviewHtml, profileHtml } from './profileview.ts';
 import { createRoom, joinLink, RoomSocket, streamUrl, type RoomInfo, type Wire } from './net.ts';
+import { distText, groupTeams, initials, markOf, markText, statusOf, teamKey } from './hostmodel.ts';
 
-interface Person { id: string; name: string; color: string; on: boolean; mode: string; status: string; step: number; speed: number; steps: number; dist: number; at: number }
+interface Person { id: string; name: string; team: string | null; color: string; on: boolean; mode: string; status: string; step: number; speed: number; steps: number; dist: number; at: number; n: number; ann: number }
 
-const LIVE_MS = 4000, MAX_SPEED = 3;
+const LIVE_MS = 4000;
+const ico = (d: string) => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const ICONS = {
+  school: ico('<path d="M3 9l9-5 9 5-9 5-9-5z"/><path d="M7 11.5V16c0 1.2 2.2 2.5 5 2.5s5-1.3 5-2.5v-4.5"/>'),
+  team: ico('<circle cx="9" cy="8" r="3"/><path d="M3 19c0-3 2.7-5 6-5s6 2 6 5"/><circle cx="17" cy="9" r="2.4"/><path d="M17 14c2.4 0 4 1.6 4 4"/>'),
+  play: ico('<path d="M8 6l10 6-10 6V6z"/>'),
+  person: ico('<circle cx="12" cy="8" r="3.5"/><path d="M5 20c0-3.6 3-6 7-6s7 2.400 7 6"/>'),
+  walk: ico('<circle cx="13" cy="4.500" r="1.800"/><path d="M12 8l-3 4 3 2v6M12 8l3 3 3 1M9 12l-3 6"/>'),
+};
+const SAMPLE_TEAMS = ['Sunrise', 'Hikers', 'Comets'];
 
 const app = document.querySelector<HTMLElement>('#app')!;
 app.innerHTML = `
 <header class="top">
-  <h1>Kilometre <span>Walk</span></h1>
-  <span class="seg" id="mode"><button data-mode="class" class="on">Class</button><button data-mode="team">Team</button></span>
-  <label class="goal" id="goal" hidden>Goal <input id="goal-km" type="number" min="0.1" max="1000" step="0.5" value="5"> km</label>
+  <h1 class="brand"><i aria-hidden="true"></i>Kilometre <span>Walk</span></h1>
+  <span class="seg ctl" id="mode" role="group" aria-label="Mode"><button data-mode="class" class="on">Class</button><button data-mode="team">Team</button></span>
+  <label class="goal ctl" id="goal" hidden>Goal <input id="goal-km" type="number" min="0.1" max="1000" step="0.5" value="5"> km</label>
   <span class="grow"></span>
-  <span class="conn" id="conn">Connecting...</span>
-  <button id="sample-start">See a sample class</button>
-  <button id="sample-student">See a sample student</button>
-  <button id="sample-teammate" hidden>See a sample teammate</button>
-  <button id="report-open">Class report</button>
-  <button id="reset">Start again</button>
+  <span class="conn ctl" id="conn">Connecting...</span>
+  <button class="ctl live-only" id="report-open">Class report</button>
+  <button class="ctl live-only" id="reset">Start again</button>
 </header>
-<section class="stage">
-  <div class="sample-banner" id="sample-banner" hidden><span><b>Sample class.</b> Made-up students walking in real time. Nothing is sent or saved.</span><span class="grow"></span><button id="sample-exit">Exit sample</button></div>
-  <p class="next-line" id="next-line"></p>
-  <div class="total" id="total">
-    <div class="total-head"><b id="total-label">Class total</b><span class="big" id="total-num">0 <small>m</small></span></div>
-    <div class="bar" id="bar"><div class="fill" id="fill"></div><span class="end" id="bar-end">1 km</span></div>
-    <div class="compare" id="compare">Everyone walks together to fill the kilometre.</div>
+
+<main>
+<section class="screen" id="screen-start">
+  <div class="hero">
+    <p class="eyebrow">Walk together, count every step</p>
+    <h2 class="display">Walk a <em>kilometre</em> together.</h2>
+    <p class="lead">Walk together, count every step, fill the kilometre. Everyone joins from a phone or laptop, no sign up.</p>
+    <div class="choices">
+      <button class="choice glass" id="start-class"><span class="disc">${ICONS.school}</span><span class="ct"><b>Class walk</b><span>A class fills one kilometre together</span></span></button>
+      <button class="choice glass" id="start-team"><span class="disc">${ICONS.team}</span><span class="ct"><b>Team walk</b><span>A workplace team works towards a km goal</span></span></button>
+    </div>
+    <p class="error" id="start-error" role="alert" hidden></p>
+    <div class="samples-slot" id="samples-start"><div class="samples" id="samples">
+      <button class="link" id="sample-start"><span class="disc">${ICONS.play}</span>See a sample class</button>
+      <button class="link" id="sample-student"><span class="disc">${ICONS.person}</span>See a sample student</button>
+      <button class="link" id="sample-teammate" hidden><span class="disc">${ICONS.walk}</span>See a sample teammate</button>
+    </div></div>
   </div>
-  <div class="cards" id="cards"><div class="empty" id="empty">
-    <p class="lead">Scan the code to join the walk</p>
-    <ol class="guide">
-      <li><b>1</b><span>Show this screen. The room code and QR are on the right.</span></li>
-      <li><b>2</b><span>Students scan the QR with their phone and prop it up 3 to 5 m away.</span></li>
-      <li><b>3</b><span>Each student walks across the camera's view. Their card fills in here.</span></li>
-    </ol>
-    <button id="sample-start-2" class="primary">See a sample class</button>
-    <button id="sample-student-2">See a sample student</button>
-    <small>No phones or camera needed.</small>
-  </div></div>
 </section>
-<aside class="side">
-  <div class="join"><canvas id="qr" width="260" height="260"></canvas><div><div class="code" id="code">-----</div><small id="join-url">Scan, or open the link and type the code</small></div></div>
-  <details class="how"><summary>Details: how the numbers are made</summary><p>Each phone watches one student walk across the view. Step length is the gap between the ankles, scaled from the student's height. Speed is how fast the hips move. Steps times step length gives metres. Only these numbers leave the phone, never video.</p></details>
-  <div class="prompts">
-    <h2>Teacher</h2>
-    <div class="steps" id="steps"></div>
-    <div class="say" id="say"></div>
-    <div class="sub" id="sub"></div>
-    <div class="answer" id="answer" hidden></div>
-    <div class="said" id="said" hidden></div>
-    <button id="reveal" hidden>Show the answer</button>
-    <div class="nav"><button id="prev">Back</button><button id="next" class="primary">Next</button></div>
+
+<section class="screen" id="screen-lobby">
+  <div class="lobby">
+    <div class="lobby-qr glass" id="lobby-join-slot"><div class="joinbox" id="joinbox">
+      <canvas id="qr" width="640" height="640" aria-label="QR code to join"></canvas>
+      <div class="joininfo"><p class="eyebrow">Join with code</p><div class="code" id="code">-----</div><div class="url" id="join-url"></div><a class="here" id="join-here" target="_blank" rel="noopener">Join from this computer</a></div>
+    </div></div>
+    <ol class="steps3">
+      <li class="glass"><b>1</b><span>Scan or open the link</span></li>
+      <li class="glass"><b>2</b><span>Type your name and team</span></li>
+      <li class="glass"><b>3</b><span>Stand back so your whole body shows, then walk</span></li>
+    </ol>
+    <div class="glass waiting">
+      <div class="whead"><h2 id="waiting-title">Waiting for people...</h2><button class="primary go" id="lobby-go" hidden>Everyone is here, start</button></div>
+      <div class="chips" id="waiting-list"></div>
+    </div>
   </div>
-</aside>
-<div class="report" id="report" hidden>
-  <div class="report-card">
+</section>
+
+<section class="screen" id="screen-live">
+  <div class="livegrid">
+    <div class="main">
+      <div class="sample-banner" id="sample-banner" hidden><span><b>Sample class.</b> Made-up students walking in real time. Nothing is sent or saved.</span><span class="grow"></span><button id="sample-exit">Exit sample</button></div>
+      <div class="total glass" id="total">
+        <div class="total-head"><b id="total-label">Class total</b><span class="big" id="total-num">0 <small>m</small></span></div>
+        <div class="bar" id="bar"><div class="fill" id="fill"></div><span class="end" id="bar-end">1 km</span></div>
+        <div class="compare" id="compare">Everyone walks together to fill the kilometre.</div>
+      </div>
+      <div class="board glass">
+        <div class="lhead"><span>#</span><span></span><span>Name</span><span class="c">Steps</span><span class="c">Walked</span><span class="c">Speed</span><span>Status</span></div>
+        <div class="lrows" id="cards"></div>
+        <p class="next-line" id="next-line"></p>
+      </div>
+    </div>
+    <aside class="side">
+      <div class="glass corner" id="live-join-slot"></div>
+      <div class="glass teams" id="teams" hidden><h2>Teams</h2><div id="team-rows"></div></div>
+      <details class="glass prompts" id="prompts-box" open>
+        <summary>Teacher prompts</summary>
+        <div class="steps" id="steps"></div>
+        <div class="say" id="say"></div>
+        <div class="sub" id="sub"></div>
+        <div class="answer" id="answer" hidden></div>
+        <div class="said" id="said" hidden></div>
+        <button id="reveal" hidden>Show the answer</button>
+        <div class="nav"><button id="prev">Back</button><button id="next" class="primary">Next</button></div>
+      </details>
+    </aside>
+  </div>
+</section>
+</main>
+
+<footer class="foot" id="samples-foot"></footer>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="modal" id="confirm" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+  <div class="modal-card small">
+    <h2 id="confirm-title">Start again?</h2>
+    <p>This clears everyone's steps and distance. People stay in the room.</p>
+    <div class="report-actions"><button id="confirm-no">Keep walking</button><button id="confirm-yes" class="primary">Yes, start again</button></div>
+  </div>
+</div>
+<div class="modal report" id="report" hidden>
+  <div class="modal-card report-card">
+    <div class="sheet-x"><button id="report-x">Close</button></div>
     <h2 id="report-headline"></h2>
     <p id="report-sub"></p>
     <ul id="report-facts"></ul>
-    <table id="report-table"></table>
+    <div class="tablewrap"><table id="report-table"></table></div>
     <p id="report-hint" hidden>Click a student to open their profile.</p>
     <section class="weeks" id="report-weeks" hidden></section>
     <details><summary>Details: how these are worked out</summary><p>Steps for 1 km is 1000 m divided by the student's average step length. Time for 1 km uses their average walking speed. Class total adds everyone's metres together.</p></details>
     <div class="report-actions"><button id="report-close" class="primary">Close</button></div>
   </div>
 </div>
-<div class="report" id="profile" hidden>
-  <div class="report-card">
+<div class="modal report" id="profile" hidden>
+  <div class="modal-card report-card">
+    <div class="sheet-x"><button id="profile-x">Close</button></div>
     <div class="sample-banner" id="profile-banner"><span id="profile-banner-text"></span><span class="grow"></span><button id="profile-exit">Exit sample</button></div>
     <div id="profile-body"></div>
     <div class="report-actions"><button id="profile-close">Close</button><button id="profile-class" class="primary" hidden>See their class</button></div>
@@ -86,55 +142,108 @@ let view = real;
 let sample: { cls: SampleClass; t0: number; speed: number; step: number; done: boolean; timer: number } | null = null;
 let saved = { prompt: 0, revealed: false };
 const sampleSpeed = Math.min(30, Math.max(1, Number(new URLSearchParams(location.search).get('samplespeed')) || 1));
-let starting = false;
+let starting = false, booted = false, started = false, rosterSeen = false, nextN = 0;
 let prompt = 0, teamMode = false, goalKm = 5, socket: RoomSocket | null = null, room: RoomInfo | null = null, revealed = false, queued = false;
-
-const GAUGE = Math.PI * 80;
-const cardHtml = (p: Person) => `
-  <div class="who"><i></i><span></span><em class="badge" hidden></em></div>
-  <svg class="gauge" viewBox="0 0 200 112" aria-hidden="true"><path class="track" d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke-width="16" stroke-linecap="round"/><path class="arc" d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke-width="16" stroke-linecap="round" stroke-dasharray="${GAUGE}" stroke-dashoffset="${GAUGE}"/><text class="v" x="100" y="86" text-anchor="middle">0.0</text><text class="u" x="100" y="106" text-anchor="middle">metres per second</text></svg>
-  <div class="nums"><div><b data-k="step">--</b><span>step (m)</span></div><div><b data-k="steps">0</b><span>steps</span></div><div><b data-k="dist">0</b><span>walked</span></div></div>
-  <div class="pace"></div>`;
+let flags = { half: false, goal: false };
+const teamAnn = new Map<string, number>();
 
 function live(p: Person) { return p.on && performance.now() - p.at < LIVE_MS; }
+const teamOf = (p: Person) => (sample ? (teamMode ? SAMPLE_TEAMS[p.n % SAMPLE_TEAMS.length] : null) : p.team);
+
+/* Toasts: one at a time, about 3 s each, at most two waiting. */
+const toasts: { text: string; big: boolean }[] = [];
+let toasting = false;
+function toast(text: string, big = false) {
+  if (toasts.some((t) => t.text === text)) return;
+  if (big) { const i = toasts.findIndex((t) => !t.big); if (toasts.length >= 2 && i >= 0) toasts.splice(i, 1); toasts.push({ text, big }); }
+  else { if (toasts.length >= 2) return; toasts.push({ text, big }); }
+  pump();
+}
+function pump() {
+  if (toasting) return;
+  const t = toasts.shift();
+  if (!t) return;
+  toasting = true;
+  const el = $('toast');
+  el.textContent = t.text;
+  el.classList.toggle('big', t.big);
+  el.classList.add('show');
+  setTimeout(() => { el.classList.remove('show'); setTimeout(() => { toasting = false; pump(); }, 350); }, 3000);
+}
 
 function renderCards() {
-  const walkers = [...view.people.values()].map((p) => ({ id: p.id, distance: p.dist, speed: live(p) ? p.speed : null, live: live(p) }));
+  const list = [...view.people.values()];
+  const walkers = list.map((p) => ({ id: p.id, distance: p.dist, speed: live(p) ? p.speed : null, live: live(p) }));
   const best = fastest(walkers);
-  $('empty').hidden = view.people.size > 0;
-  for (const p of view.people.values()) {
+  const names = new Map(groupTeams(list.map((p) => ({ id: p.id, name: p.name, team: teamOf(p), dist: p.dist }))).map((r) => [r.key, r.name]));
+  const sorted = [...list].sort((a, b) => b.dist - a.dist || a.n - b.n);
+  const box = $('cards');
+  sorted.forEach((p, i) => {
     let el = view.cards.get(p.id);
     if (!el) {
       el = document.createElement('article');
-      el.className = 'card';
+      el.className = 'lrow';
       el.dataset.id = p.id;
       if (sample) { el.tabIndex = 0; el.setAttribute('role', 'button'); }
-      el.innerHTML = cardHtml(p);
-      el.querySelector('.who span')!.textContent = p.name;
-      $('cards').appendChild(el);
+      el.innerHTML = `<b class="rank"></b><span class="av"></span><span class="nm"><span class="name"></span><em class="chip" hidden></em><em class="badge" hidden>Fastest<span class="more"> right now</span></em></span><span class="c steps"><b data-k="steps">0</b></span><span class="c dist"><b data-k="dist">0 m</b></span><span class="c spd"><b data-k="speed">0.0</b><small>m/s</small></span><span class="st"><i class="dot"></i><span class="hint"></span></span>`;
       view.cards.set(p.id, el);
     }
-    const on = live(p), speed = on ? p.speed : 0, gone = !p.on;
+    if (box.children[i] !== el) box.insertBefore(el, box.children[i] ?? null);
+    const on = live(p), speed = on ? p.speed : 0, s = statusOf({ on: p.on, fresh: on, status: p.status, speed, steps: p.steps });
+    const team = names.get(teamKey(teamOf(p))) ?? null;
     el.style.setProperty('--c', p.color);
-    el.classList.toggle('gone', gone);
+    el.classList.toggle('gone', !p.on);
     el.classList.toggle('fastest', best === p.id);
-    const badge = el.querySelector<HTMLElement>('.badge')!;
-    badge.hidden = !gone && best !== p.id;
-    badge.textContent = gone ? 'Left' : 'Fastest right now';
-    badge.classList.toggle('left', gone);
-    el.querySelector('.arc')!.setAttribute('stroke-dashoffset', String(GAUGE * (1 - Math.min(speed / MAX_SPEED, 1))));
-    el.querySelector('.v')!.textContent = speed.toFixed(1);
-    el.querySelector('[data-k=step]')!.textContent = p.step > 0 ? p.step.toFixed(2) : '--';
+    el.querySelector('.rank')!.textContent = String(i + 1);
+    el.querySelector('.av')!.textContent = initials(p.name);
+    el.querySelector('.name')!.textContent = p.name;
+    const chip = el.querySelector<HTMLElement>('.chip')!;
+    chip.hidden = !team;
+    chip.textContent = team ?? '';
+    el.querySelector<HTMLElement>('.badge')!.hidden = best !== p.id;
     el.querySelector('[data-k=steps]')!.textContent = String(p.steps);
-    el.querySelector('[data-k=dist]')!.textContent = p.dist >= 1000 ? `${(p.dist / 1000).toFixed(2)} km` : `${Math.round(p.dist)} m`;
-    const mins = minutesPerKm(speed);
-    el.querySelector('.pace')!.innerHTML = gone ? 'Walked ' + formatDistance(p.dist) : mins === null ? `<span class="hint">${hint(p)}</span>` : `At this pace 1 km takes<b>${formatDuration(mins)}</b>`;
-  }
+    el.querySelector('[data-k=dist]')!.textContent = distText(p.dist);
+    el.querySelector('[data-k=speed]')!.textContent = speed.toFixed(1);
+    el.querySelector('.st')!.className = `st ${s.tone}`;
+    el.querySelector('.hint')!.textContent = s.hint;
+  });
+  for (const [id, el] of view.cards) if (!view.people.has(id)) { el.remove(); view.cards.delete(id); }
+  renderTeams(list);
 }
 
-function hint(p: Person) {
-  if (!live(p)) return 'Waiting for numbers';
-  return ({ back: 'Needs to move further back', closer: 'Needs to move closer', nobody: 'Not in the camera yet', frame: 'Stay in the view', walk: 'Walk five steps across', ok: 'Standing still' } as Record<string, string>)[p.status] ?? 'Start walking';
+function renderTeams(list: Person[]) {
+  const rows = groupTeams(list.map((p) => ({ id: p.id, name: p.name, team: teamOf(p), dist: p.dist })));
+  $('teams').hidden = !rows.length;
+  if (!rows.length) return;
+  const top = rows[0].dist || 1;
+  $('team-rows').innerHTML = rows.map((r, i) => `<div class="trow"><b class="rank">${i + 1}</b><div class="tmid"><div class="tname"><span></span><small>${r.members} ${r.members === 1 ? 'person' : 'people'}</small></div><div class="tbar"><i style="width:${Math.max(2, (r.dist / top) * 100)}%"></i></div></div><b class="tdist">${distText(r.dist)}</b></div>`).join('');
+  $('team-rows').querySelectorAll('.tname span').forEach((el, i) => { el.textContent = rows[i].name; });
+}
+
+function renderLobby() {
+  const list = [...real.people.values()];
+  $('waiting-title').textContent = list.length ? `${list.length} ${list.length === 1 ? 'person has' : 'people have'} joined` : 'Waiting for people...';
+  const box = $('waiting-list');
+  const have = new Map([...box.children].map((el) => [(el as HTMLElement).dataset.id!, el as HTMLElement]));
+  for (const [id, el] of have) if (!real.people.has(id)) el.remove();
+  for (const p of list) {
+    let el = have.get(p.id);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'person';
+      el.dataset.id = p.id;
+      el.innerHTML = '<span class="av"></span><b></b><small hidden></small>';
+      box.appendChild(el);
+    }
+    el.style.setProperty('--c', p.color);
+    el.querySelector('.av')!.textContent = initials(p.name);
+    el.querySelector('b')!.textContent = p.name;
+    const tm = el.querySelector<HTMLElement>('small')!;
+    tm.hidden = !p.team;
+    tm.textContent = p.team ?? '';
+  }
+  document.querySelector('.lobby')!.classList.toggle('joined', list.length > 0);
+  $('lobby-go').hidden = !list.length;
 }
 
 function renderTotal() {
@@ -149,11 +258,19 @@ function renderTotal() {
   if (!bar.querySelector('.tick')) for (const f of [0.25, 0.5, 0.75]) { const t = document.createElement('i'); t.className = 'tick'; t.style.left = `${f * 100}%`; bar.appendChild(t); }
   const c = compare(total);
   $('compare').innerHTML = c ? `That is <em>${c.text}</em>${pr.done ? '' : ` &middot; ${formatDistance(pr.remaining)} to go`}` : 'Everyone walks together to fill the kilometre.';
+  return { total, pr };
 }
+
+function checkTotal(pr: { fraction: number; done: boolean }) {
+  if (sample && !sample.done && sample.step < 0) return;
+  if (!flags.half && pr.fraction >= 0.5) { flags.half = true; toast('Halfway there!', true); }
+  if (!flags.goal && pr.done) { flags.goal = true; flags.half = true; toast(teamMode ? 'Goal reached! Well done, team!' : 'A whole kilometre! Well done, class!', true); }
+}
+const reseedFlags = () => { const t = totalDistance([...view.people.values()].map((p) => ({ distance: p.dist }))), pr = progress(t, teamMode ? goalKm * 1000 : KM); flags = { half: pr.fraction >= 0.5, goal: pr.done }; };
 
 function renderPrompts() {
   const p = PROMPTS[prompt];
-  $('steps').innerHTML = PROMPTS.map((_, i) => `<button data-i="${i}" class="${i === prompt ? 'on' : i < prompt ? 'past' : ''}">${i + 1}</button>`).join('');
+  $('steps').innerHTML = PROMPTS.map((_, i) => `<button data-i="${i}" class="${i === prompt ? 'on' : i < prompt ? 'past' : ''}" aria-label="Prompt ${i + 1}">${i + 1}</button>`).join('');
   $('say').textContent = p.say;
   $('sub').textContent = p.sub;
   const hasAnswer = 'answer' in p;
@@ -162,7 +279,7 @@ function renderPrompts() {
   if (hasAnswer) $('answer').textContent = `1000 m / 0.25 m = ${p.answer!()}`;
   const said = sample ? sampleAnswers(prompt, sample.cls).filter(() => prompt !== 1 || revealed) : [];
   $('said').hidden = !said.length;
-  $('said').innerHTML = said.length ? `<h3>Sample student answers</h3>${said.map((a) => `<p><b></b><span></span></p>`).join('')}` : '';
+  $('said').innerHTML = said.length ? `<h3>Sample student answers</h3>${said.map(() => `<p><b></b><span></span></p>`).join('')}` : '';
   $('said').querySelectorAll('p').forEach((el, i) => { el.querySelector('b')!.textContent = said[i].name; el.querySelector('span')!.textContent = said[i].text; });
   ($('prev') as HTMLButtonElement).disabled = prompt === 0;
   ($('next') as HTMLButtonElement).disabled = prompt === PROMPTS.length - 1;
@@ -170,15 +287,42 @@ function renderPrompts() {
 
 function nextLine(): string {
   const list = [...view.people.values()], total = totalDistance(list.map((p) => ({ distance: p.dist })));
-  if (sample) return sample.done ? 'The sample class is finished. Read the report, then exit to run a real class.' : 'This is a made-up class walking in real time. Watch the cards fill the kilometre.';
-  if (!list.length) return 'Show this screen and ask students to scan the code with their phones.';
-  if (total >= KM) return 'You did it. Open the class report to see what the class found.';
-  if (list.every((p) => p.steps === 0)) return `${list.length} joined. Ask them to prop their phones 3 to 5 m away and walk across the camera's view.`;
-  return `${list.length} walking. Use Next for the next question while they keep going.`;
+  if (sample) return sample.done ? 'The sample class is finished. Read the report, then exit to run a real class.' : 'This is a made-up class walking in real time.';
+  if (total >= (teamMode ? goalKm * 1000 : KM)) return 'You did it. Open the report to see what everyone found.';
+  if (list.every((p) => p.steps === 0)) return `${list.length} joined. Ask them to stand back and walk across the camera's view.`;
+  return teamMode ? `${list.length} walking. Keep going to reach ${goalKm} km.` : `${list.length} walking. Use Next for the next question while they keep going.`;
 }
 
-function render() { queued = false; renderCards(); renderTotal(); $('next-line').textContent = nextLine(); }
-const schedule = () => { if (!queued) { queued = true; requestAnimationFrame(render); } };
+function currentView(): 'boot' | 'start' | 'lobby' | 'live' {
+  if (!booted) return 'boot';
+  if (sample) return 'live';
+  if (!room) return 'start';
+  if (started || [...real.people.values()].some((p) => p.steps > 0)) return real.people.size ? 'live' : 'lobby';
+  return 'lobby';
+}
+
+function setView() {
+  const v = currentView();
+  if (document.body.dataset.view !== v) {
+    document.body.dataset.view = v;
+    if (v === 'lobby') $('lobby-join-slot').appendChild($('joinbox'));
+    if (v === 'live') $('live-join-slot').appendChild($('joinbox'));
+    $('joinbox').className = `joinbox ${v === 'lobby' ? 'big' : 'small'}`;
+    ($('samples') as HTMLElement).parentElement !== (v === 'start' ? $('samples-start') : $('samples-foot')) && (v === 'start' ? $('samples-start') : $('samples-foot')).appendChild($('samples'));
+  }
+}
+
+function render() {
+  queued = false;
+  setView();
+  renderCards();
+  if (!sample && currentView() === 'lobby') renderLobby();
+  const { pr } = renderTotal();
+  checkTotal(pr);
+  $('next-line').textContent = nextLine();
+  $('reset').hidden = false;
+}
+const schedule = () => { if (!queued) { queued = true; setTimeout(render, 150); } };
 
 function setPrompt(i: number) {
   prompt = Math.max(0, Math.min(PROMPTS.length - 1, i));
@@ -187,52 +331,105 @@ function setPrompt(i: number) {
   if (!sample) socket?.send({ type: 'state', state: { prompt } });
 }
 
+function celebrate(p: Person) {
+  const team = teamOf(p);
+  const mark = markOf(p.dist);
+  if (mark > p.ann) { p.ann = mark; toast(`${p.name} reached ${markText(mark)}`); }
+  if (!team) return;
+  const rows = groupTeams([...view.people.values()].map((q) => ({ id: q.id, name: q.name, team: teamOf(q), dist: q.dist })));
+  for (const r of rows) {
+    const km = Math.floor(r.dist / KM), seen = teamAnn.get(r.key) ?? 0;
+    if (km > seen) { teamAnn.set(r.key, km); toast(`Team ${r.name} passed ${km} km`, true); }
+  }
+}
+
 function onMessage(m: Wire) {
   if (m.type === 'roster') {
     const seen = new Set<string>();
-    for (const r of m.players as { id: string; name: string; color: string; on: boolean; stats: Record<string, number | string> | null }[]) {
+    for (const r of m.players as { id: string; name: string; team?: string | null; color: string; on: boolean; stats: Record<string, number | string> | null }[]) {
       seen.add(r.id);
-      const p = real.people.get(r.id) ?? { id: r.id, name: r.name, color: r.color, on: r.on, mode: 'camera', status: 'idle', step: 0, speed: 0, steps: 0, dist: 0, at: -Infinity };
-      p.name = r.name; p.color = r.color; p.on = r.on;
-      if (r.stats && !real.people.has(r.id)) apply(p, r.stats);
+      const isNew = !real.people.has(r.id);
+      const p = real.people.get(r.id) ?? { id: r.id, name: r.name, team: null, color: r.color, on: r.on, mode: 'camera', status: 'idle', step: 0, speed: 0, steps: 0, dist: 0, at: -Infinity, n: nextN++, ann: 0 };
+      p.name = r.name; p.color = r.color; p.on = r.on; p.team = typeof r.team === 'string' && r.team.trim() ? r.team : null;
+      if (r.stats && isNew) { apply(p, r.stats); p.ann = markOf(p.dist); }
       real.people.set(r.id, p);
+      if (isNew && rosterSeen) toast(`${p.name} joined${p.team ? ` (Team ${p.team})` : ''}`);
     }
+    rosterSeen = true;
     for (const id of [...real.people.keys()]) if (!seen.has(id)) { real.people.delete(id); real.cards.get(id)?.remove(); real.cards.delete(id); }
+    if (!real.people.size) started = false;
+    for (const p of real.people.values()) { const k = teamKey(p.team); if (k && !teamAnn.has(k)) teamAnn.set(k, Math.floor(groupTeams([...real.people.values()].map((q) => ({ id: q.id, name: q.name, team: q.team, dist: q.dist }))).find((r) => r.key === k)!.dist / KM)); }
     schedule();
   } else if (m.type === 'stats') {
     const p = real.people.get(String(m.from));
-    if (p) { apply(p, m as unknown as Record<string, number | string>); p.on = true; schedule(); }
+    if (p) { apply(p, m as unknown as Record<string, number | string>); p.on = true; if (view === real) celebrate(p); if (p.steps > 0) started = true; schedule(); }
   }
 }
 function apply(p: Person, s: Record<string, number | string>) {
   p.mode = String(s.mode); p.status = String(s.status); p.step = Number(s.step); p.speed = Number(s.speed); p.steps = Number(s.steps); p.dist = Number(s.dist); p.at = performance.now();
 }
 
-async function openRoom(): Promise<RoomInfo> {
+const store = {
+  get(): { team: boolean; goal: number } | null { try { return JSON.parse(sessionStorage.getItem('km-host') || 'null'); } catch { return null; } },
+  set() { try { sessionStorage.setItem('km-host', JSON.stringify({ team: teamMode, goal: goalKm })); } catch { /* optional */ } },
+};
+
+async function savedRoom(): Promise<RoomInfo | null> {
   try {
-    const saved = JSON.parse(sessionStorage.getItem('km-room') || 'null') as RoomInfo | null;
-    if (saved && saved.expiresAt > Date.now()) {
-      const r = await fetch(new URL(`rooms/${saved.code}/status`, location.origin + '/'), { signal: AbortSignal.timeout(5000) }).catch(() => null);
-      if (r?.ok) return saved;
+    const s = JSON.parse(sessionStorage.getItem('km-room') || 'null') as RoomInfo | null;
+    if (s && s.expiresAt > Date.now()) {
+      const r = await fetch(new URL(`rooms/${s.code}/status`, location.origin + '/'), { signal: AbortSignal.timeout(5000) }).catch(() => null);
+      if (r?.ok) return s;
     }
-  } catch { /* fresh room */ }
-  const info = await createRoom();
-  try { sessionStorage.setItem('km-room', JSON.stringify(info)); } catch { /* optional */ }
-  return info;
+  } catch { /* none */ }
+  return null;
 }
 
-async function start() {
-  if (starting || room) return;
-  starting = true;
-  try { room = await openRoom(); } catch (e) { $('conn').textContent = (e as Error).message; return; }
+function setMode(team: boolean) {
+  teamMode = team;
+  document.querySelectorAll('#mode button').forEach((x) => x.classList.toggle('on', (x as HTMLElement).dataset.mode === (team ? 'team' : 'class')));
+  $('goal').hidden = !team;
+  $('sample-teammate').hidden = !team;
+  ($('prompts-box') as HTMLDetailsElement).open = !team;
+  ($('goal-km') as HTMLInputElement).value = String(goalKm);
+  reseedFlags();
+  store.set();
+}
+
+function enterRoom(info: RoomInfo) {
+  room = info;
   $('code').textContent = room.code;
   const link = joinLink(room.code);
   $('join-url').textContent = link.replace(/^https?:\/\//, '');
-  void QRCode.toCanvas($<HTMLCanvasElement>('qr'), link, { width: 260, margin: 2, errorCorrectionLevel: 'M', color: { dark: '#121a2e', light: '#ffffff' } });
+  ($('join-here') as HTMLAnchorElement).href = link;
+  const qr = $<HTMLCanvasElement>('qr');
+  void QRCode.toCanvas(qr, link, { width: 640, margin: 2, errorCorrectionLevel: 'M', color: { dark: '#1d2433', light: '#ffffff' } }).then(() => { qr.style.width = ''; qr.style.height = ''; });
   socket = new RoomSocket(() => streamUrl(room!.code, { role: 'host', token: room!.token }), onMessage, (on, final) => {
     if (!sample) { $('conn').textContent = final ? 'Room ended. Reload to start a new one.' : on ? 'Live' : 'Reconnecting...'; $('conn').classList.toggle('live', on); }
     if (on && !sample) socket?.send({ type: 'state', state: { prompt } });
   });
+  if (!sample) { $('conn').textContent = 'Connecting...'; }
+  render();
+}
+
+async function begin(team: boolean) {
+  if (starting || room) return;
+  starting = true;
+  const btns = [$('start-class'), $('start-team')] as HTMLButtonElement[];
+  btns.forEach((b) => { b.disabled = true; });
+  $('start-error').hidden = true;
+  try {
+    const info = await createRoom();
+    try { sessionStorage.setItem('km-room', JSON.stringify(info)); } catch { /* optional */ }
+    setMode(team);
+    enterRoom(info);
+  } catch (e) {
+    $('start-error').textContent = (e as Error).message || 'Could not start a room. Try again.';
+    $('start-error').hidden = false;
+  } finally {
+    starting = false;
+    btns.forEach((b) => { b.disabled = false; });
+  }
 }
 
 function rowsOf(): { name: string; color: string; steps: number; dist: number; step: number; speed: number }[] {
@@ -288,11 +485,12 @@ function currentReport(): Report {
 function sampleTick() {
   if (!sample) return;
   const t = Math.min(SAMPLE_SECONDS, ((performance.now() - sample.t0) / 1000) * sample.speed);
-  const now = performance.now();
+  const now = performance.now(), first = sample.step < 0;
   for (const r of sampleAt(sample.cls, t)) {
-    const p = view.people.get(r.id) ?? { id: r.id, name: r.name, color: r.color, on: true, mode: 'camera', status: 'walk', step: 0, speed: 0, steps: 0, dist: 0, at: now };
+    const p = view.people.get(r.id) ?? { id: r.id, name: r.name, team: null, color: r.color, on: true, mode: 'camera', status: 'walk', step: 0, speed: 0, steps: 0, dist: 0, at: now, n: nextN++, ann: 0 };
     Object.assign(p, { on: true, status: r.status, step: r.step, speed: r.speed, steps: r.steps, dist: r.dist, at: now });
     view.people.set(r.id, p);
+    if (!first) celebrate(p);
   }
   const s = scriptAt(t);
   if (s.index !== sample.step) { sample.step = s.index; prompt = s.prompt; revealed = s.reveal; renderPrompts(); }
@@ -313,8 +511,11 @@ function startSample() {
   if (sample) return;
   saved = { prompt, revealed };
   view = { people: new Map(), cards: new Map() };
-  $('cards').replaceChildren($('empty'));
+  $('cards').replaceChildren();
+  teamAnn.clear();
+  flags = { half: false, goal: false };
   sample = { cls: buildSampleClass(), t0: performance.now(), speed: sampleSpeed, step: -1, done: false, timer: 0 };
+  booted = true;
   document.body.classList.add('sampling');
   $('sample-banner').hidden = false;
   $('conn').textContent = 'Sample (offline)';
@@ -331,15 +532,16 @@ function exitSample() {
   view = real;
   $('report').hidden = true;
   closeProfile();
-  $('cards').replaceChildren($('empty'), ...real.cards.values());
+  $('cards').replaceChildren(...real.cards.values());
   document.body.classList.remove('sampling');
   $('sample-banner').hidden = true;
   prompt = saved.prompt; revealed = saved.revealed;
   $('conn').textContent = room ? (socket?.online ? 'Live' : 'Reconnecting...') : 'Connecting...';
   $('conn').classList.toggle('live', !!socket?.online);
+  teamAnn.clear();
+  reseedFlags();
   renderPrompts();
   render();
-  if (!room) void start();
 }
 
 function restartSample() {
@@ -355,52 +557,70 @@ function restartSample() {
   saved = keep;
 }
 
+function resetWalk() {
+  for (const p of real.people.values()) Object.assign(p, { steps: 0, dist: 0, speed: 0, step: 0, ann: 0 });
+  teamAnn.clear();
+  flags = { half: false, goal: false };
+  socket?.send({ type: 'reset' });
+  render();
+}
+
+$('start-class').addEventListener('click', () => void begin(false));
+$('start-team').addEventListener('click', () => void begin(true));
+$('lobby-go').addEventListener('click', () => { started = true; render(); });
 $('sample-start').addEventListener('click', startSample);
-$('sample-start-2').addEventListener('click', startSample);
 const openFeatured = () => openProfile(FEATURED_ID);
 $('sample-student').addEventListener('click', openFeatured);
-$('sample-student-2').addEventListener('click', openFeatured);
 $('sample-teammate').addEventListener('click', () => openProfile(TEAMMATE_ID));
 $('profile-close').addEventListener('click', closeProfile);
-$('profile-exit').addEventListener('click', () => { if (sample) exitSample(); else { closeProfile(); if (!room) void start(); } });
+$('profile-exit').addEventListener('click', () => { if (sample) exitSample(); else closeProfile(); });
 $('profile-class').addEventListener('click', () => { closeProfile(); startSample(); });
 const personByName = (name: string) => sample?.cls.people.find((p) => p.name === name);
 $('report-table').addEventListener('click', (e) => { const tr = (e.target as HTMLElement).closest<HTMLElement>('tr[data-name]'); const p = tr && personByName(tr.dataset.name!); if (p) openProfile(p.id); });
-$('cards').addEventListener('click', (e) => { const id = (e.target as HTMLElement).closest<HTMLElement>('.card')?.dataset.id; if (sample && id) openProfile(id); });
-$('cards').addEventListener('keydown', (e) => { const el = (e.target as HTMLElement).closest<HTMLElement>('.card'); if (sample && el && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openProfile(el.dataset.id!); } });
+$('cards').addEventListener('click', (e) => { const id = (e.target as HTMLElement).closest<HTMLElement>('.lrow')?.dataset.id; if (sample && id) openProfile(id); });
+$('cards').addEventListener('keydown', (e) => { const el = (e.target as HTMLElement).closest<HTMLElement>('.lrow'); if (sample && el && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openProfile(el.dataset.id!); } });
 $('sample-exit').addEventListener('click', exitSample);
 $('report-open').addEventListener('click', () => showReport(currentReport()));
 $('report-close').addEventListener('click', () => { $('report').hidden = true; });
+$('report-x').addEventListener('click', () => { $('report').hidden = true; });
+$('profile-x').addEventListener('click', closeProfile);
 
 $('mode').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-mode]');
   if (!b) return;
-  teamMode = b.dataset.mode === 'team';
-  document.querySelectorAll('#mode button').forEach((x) => x.classList.toggle('on', x === b));
-  $('goal').hidden = !teamMode;
-  $('sample-teammate').hidden = !teamMode;
+  setMode(b.dataset.mode === 'team');
   render();
 });
-$('goal-km').addEventListener('input', () => { const v = Number(($('goal-km') as HTMLInputElement).value); if (v > 0) { goalKm = v; render(); } });
+$('goal-km').addEventListener('input', () => { const v = Number(($('goal-km') as HTMLInputElement).value); if (v > 0) { goalKm = v; reseedFlags(); store.set(); render(); } });
 $('steps').addEventListener('click', (e) => { const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-i]'); if (b) setPrompt(Number(b.dataset.i)); });
 $('prev').addEventListener('click', () => setPrompt(prompt - 1));
 $('next').addEventListener('click', () => setPrompt(prompt + 1));
 $('reveal').addEventListener('click', () => { revealed = true; renderPrompts(); });
 $('reset').addEventListener('click', () => {
   if (sample) { restartSample(); return; }
-  for (const p of view.people.values()) Object.assign(p, { steps: 0, dist: 0, speed: 0, step: 0 });
-  socket?.send({ type: 'reset' });
-  render();
+  $('confirm').hidden = false;
+  $('confirm-yes').focus();
 });
+$('confirm-no').addEventListener('click', () => { $('confirm').hidden = true; });
+$('confirm-yes').addEventListener('click', () => { $('confirm').hidden = true; resetWalk(); });
 window.addEventListener('keydown', (e) => {
-  if ((e.target as HTMLElement).tagName === 'INPUT') return;
+  if (e.key === 'Escape') { $('confirm').hidden = true; if (!$('profile').hidden) closeProfile(); else $('report').hidden = true; }
+  if ((e.target as HTMLElement).tagName === 'INPUT' || document.body.dataset.view !== 'live') return;
   if (e.key === 'ArrowRight') setPrompt(prompt + 1);
   if (e.key === 'ArrowLeft') setPrompt(prompt - 1);
 });
 setInterval(render, 1000);
 renderPrompts();
-render();
+
 const query = new URLSearchParams(location.search);
-if (query.has('sample')) startSample();
-else if (query.has('profile')) openFeatured();
-else void start();
+void (async () => {
+  if (query.has('sample')) { startSample(); return; }
+  if (query.has('profile')) { booted = true; render(); openFeatured(); return; }
+  const info = await savedRoom();
+  booted = true;
+  if (info) {
+    const s = store.get();
+    if (s) { goalKm = s.goal > 0 ? s.goal : 5; setMode(!!s.team); }
+    enterRoom(info);
+  } else render();
+})();
