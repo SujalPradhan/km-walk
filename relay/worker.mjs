@@ -97,7 +97,7 @@ export class Room {
       } else if (role !== 'player') return this.closedSocket(4001, 'Invalid connection');
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
-      this.room.connect(server, { role, name: url.searchParams.get('name'), resume: url.searchParams.get('resume') });
+      this.room.connect(server, { role, name: url.searchParams.get('name'), team: url.searchParams.get('team'), resume: url.searchParams.get('resume') });
       return new Response(null, { status: 101, webSocket: client });
     }
     return error('Not found.', 404);

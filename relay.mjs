@@ -45,7 +45,7 @@ export function attachRelay(server) {
     const role = url.searchParams.get('role'), room = find(match[1]);
     wss.handleUpgrade(req, socket, head, (ws) => {
       if (!room || !['host', 'player'].includes(role) || (role === 'host' && url.searchParams.get('token') !== room.token)) { ws.close(4001, 'Invalid connection'); return; }
-      room.room.connect(ws, { role, name: url.searchParams.get('name'), resume: url.searchParams.get('resume') });
+      room.room.connect(ws, { role, name: url.searchParams.get('name'), team: url.searchParams.get('team'), resume: url.searchParams.get('resume') });
     });
   });
   return { handle, get count() { return rooms.size; }, close() { for (const r of rooms.values()) r.room.close(); wss.close(); } };

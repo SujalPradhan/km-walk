@@ -14,6 +14,8 @@ export function cleanName(value, fallback) {
   return name || fallback;
 }
 
+export const cleanTeam = (value) => cleanName(value, null);
+
 const isObject = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const num = (v, min, max, digits) => (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? Math.round(v * 10 ** digits) / 10 ** digits : null);
 
@@ -47,7 +49,7 @@ export function createRoom({ maxPlayers = MAX_PLAYERS, now = () => Date.now() } 
   const send = (ws, p) => {
     if (ws?.readyState === 1 && (ws.bufferedAmount ?? 0) < 256 * 1024) ws.send(JSON.stringify({ v: 1, ...p }));
   };
-  const roster = () => ({ type: 'roster', players: [...players.values()].map((p) => ({ id: p.id, name: p.name, color: p.color, on: !!p.ws, stats: p.stats })) });
+  const roster = () => ({ type: 'roster', players: [...players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, color: p.color, on: !!p.ws, stats: p.stats })) });
   const pushRoster = () => {
     rosterDirty = false;
     rosterAt = now();
@@ -98,7 +100,7 @@ export function createRoom({ maxPlayers = MAX_PLAYERS, now = () => Date.now() } 
     ws.addEventListener('close', () => { if (host === ws) { host = null; hostPresence(false); } });
     return true;
   }
-  function connectPlayer(ws, { name, resume } = {}) {
+  function connectPlayer(ws, { name, team, resume } = {}) {
     let player = null;
     if (typeof resume === 'string' && resume) for (const p of players.values()) if (p.key === resume) { player = p; break; }
     if (player) {
@@ -106,13 +108,13 @@ export function createRoom({ maxPlayers = MAX_PLAYERS, now = () => Date.now() } 
     } else {
       if (players.size >= maxPlayers && !evictOffline()) { ws.close(4008, 'The room is full'); return false; }
       const n = counter++;
-      player = { id: String(n + 1), name: cleanName(name, funName(n)), color: colourFor(n), key: randomKey(), tokens: BUCKET_BURST, refill: now(), statsAt: -Infinity, seen: now(), stats: null, ws: null };
+      player = { id: String(n + 1), name: cleanName(name, funName(n)), team: cleanTeam(team), color: colourFor(n), key: randomKey(), tokens: BUCKET_BURST, refill: now(), statsAt: -Infinity, seen: now(), stats: null, ws: null };
       players.set(player.id, player);
     }
     player.ws = ws;
     player.seen = now();
     bySocket.set(ws, player);
-    send(ws, { type: 'welcome', id: player.id, name: player.name, color: player.color, resume: player.key, host: !!host });
+    send(ws, { type: 'welcome', id: player.id, name: player.name, team: player.team, color: player.color, resume: player.key, host: !!host });
     if (lastState) send(ws, { type: 'state', state: lastState });
     touchRoster();
     ws.addEventListener('message', ({ data }) => {
@@ -137,9 +139,9 @@ export function createRoom({ maxPlayers = MAX_PLAYERS, now = () => Date.now() } 
     });
     return true;
   }
-  function connect(ws, { role, name, resume } = {}) {
+  function connect(ws, { role, name, team, resume } = {}) {
     if (role === 'host') return connectHost(ws);
-    if (role === 'player') return connectPlayer(ws, { name, resume });
+    if (role === 'player') return connectPlayer(ws, { name, team, resume });
     ws.close(4001, 'Invalid connection');
     return false;
   }
